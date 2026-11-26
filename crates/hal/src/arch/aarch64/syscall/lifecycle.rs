@@ -25,6 +25,7 @@ use super::arch_state::{FpState, TrapFrame, restore_fp_state, switch_ttbr0, writ
 use super::bootstrap::{find_boot_module, register_domain, reset_shared_rings_for_role};
 use super::domain::{DomainTable, ExecutionState, WaitState, wake_notif_waiter_locked};
 use super::irq::cleanup_orphaned_irqs;
+use super::mem_ops::{dma_pin_owner, zero_and_reclaim};
 use super::{
     DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, IS_QEMU_VIRT, MAX_DOMAINS, NET_MMIO_LEN,
     NET_MMIO_VIRT, RNG_MMIO_LEN, RNG_MMIO_VIRT, RUNTIME_UNTYPED, current_cpu_idx, domain_asid,
@@ -228,6 +229,23 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
     let mut batch = [None; 8];
     while mappings.drain_for_vspace(PhysAddr::new(ttbr0), &mut batch) > 0 {}
     quiesce_virtio_dma(dying_role);
+    // Release the dead domain's DMA pins so its frames and pin-table slots are not leaked.
+    // This is only safe once its device can no longer write to them. The kernel can stop
+    // QEMU's VirtIO devices itself; it cannot stop the RP1 Ethernet MAC, so on real hardware
+    // a dead `net-pd`'s pins are kept (and its pinned frames stay out of the free pool).
+    let device_stopped = IS_QEMU_VIRT.load(Ordering::Acquire) || dying_role != DomainRole::Net;
+    if device_stopped {
+        while let Some((pa, still_pinned)) = mappings.release_one_dma_pin_of(dma_pin_owner(pd_id)) {
+            // A frame whose last capability was deleted while it was pinned has no other
+            // path back to the free pool.
+            if !still_pinned
+                && !ipc.has_live_frame_cap(pa)
+                && let Ok(frame) = PhysFrame::from_aligned(pa)
+            {
+                let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
+            }
+        }
+    }
 
     let mut vs = paging::Aarch64VSpace::from_root_phys(ttbr0, hhdm);
     vs.reclaim_all_user_frames(|frame, kind| match kind {
@@ -235,28 +253,14 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
             let _ = untyped.reclaim_frame(frame);
         }
         ReclaimedFrameKind::LeafRam => {
-            let pa = frame.start_addr();
-            if !ipc.has_live_frame_cap(pa)
-                && !mappings.has_mapping_for_phys(pa)
-                && !mappings.is_dma_pinned(pa)
-            {
-                let zeroer = paging::Aarch64VSpace::from_root_phys(ttbr0, hhdm);
-                zeroer.zero_frame(&frame);
-                mappings.clear_ever_written(pa);
-                let _ = untyped.reclaim_frame(frame);
+            if !ipc.has_live_frame_cap(frame.start_addr()) {
+                let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
             }
         }
     });
     let _ = ipc.clear_domain_cspace(pd_id, |phys, can_reclaim| {
-        if can_reclaim
-            && !mappings.has_mapping_for_phys(phys)
-            && !mappings.is_dma_pinned(phys)
-            && let Ok(frame) = PhysFrame::from_aligned(phys)
-        {
-            let zeroer = paging::Aarch64VSpace::from_root_phys(ttbr0, hhdm);
-            zeroer.zero_frame(&frame);
-            mappings.clear_ever_written(phys);
-            let _ = untyped.reclaim_frame(frame);
+        if can_reclaim && let Ok(frame) = PhysFrame::from_aligned(phys) {
+            let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
         }
     });
     drop(mappings);
@@ -374,15 +378,8 @@ pub(super) fn respawn_supervisor_fresh_vspace(frame: &mut TrapFrame) -> bool {
                 let _ = untyped.reclaim_frame(fr);
             }
             ReclaimedFrameKind::LeafRam => {
-                let pa = fr.start_addr();
-                if !ipc.has_live_frame_cap(pa)
-                    && !mappings.has_mapping_for_phys(pa)
-                    && !mappings.is_dma_pinned(pa)
-                {
-                    let zeroer = paging::Aarch64VSpace::from_root_phys(old_ttbr0, hhdm);
-                    zeroer.zero_frame(&fr);
-                    mappings.clear_ever_written(pa);
-                    let _ = untyped.reclaim_frame(fr);
+                if !ipc.has_live_frame_cap(fr.start_addr()) {
+                    let _ = zero_and_reclaim(&mut untyped, &mut mappings, fr);
                 }
             }
         });

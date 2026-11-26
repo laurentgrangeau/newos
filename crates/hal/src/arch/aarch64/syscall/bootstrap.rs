@@ -256,6 +256,18 @@ fn ensure_shared_ring_frame(slot: &AtomicU64) -> Option<PhysAddr> {
     Some(PhysAddr::new(pa))
 }
 
+/// Forget a shared-ring frame that is being returned to the free pool, so the next domain
+/// that needs the ring gets a freshly allocated frame instead of a capability to memory that
+/// now belongs to something else.
+pub(super) fn forget_shared_ring_frame(phys: PhysAddr) {
+    if phys.raw() == 0 {
+        return;
+    }
+    for slot in [&NET_SSH_RING_PHYS, &SSH_KEY_RING_PHYS, &NET_DMA_RING_PHYS] {
+        let _ = slot.compare_exchange(phys.raw(), 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 /// Zero any shared-memory ring frames touched by `role` and signal `RING_PEER_RESET_BIT` on
 /// surviving peers so shared `SpscRing` indices never desync across protection domain respawns.
 #[cfg(feature = "userspace")]

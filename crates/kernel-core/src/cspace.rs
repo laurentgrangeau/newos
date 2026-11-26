@@ -1082,7 +1082,9 @@ impl<const SLOTS: usize> CNode<SLOTS> {
             CapObject::Frame {
                 phys: frame.start_addr(),
             },
-            Rights::ALL,
+            // The frame inherits at most the rights of the `Untyped` it was carved from, like
+            // every other retyped object: an attenuated `Untyped` must not mint full authority.
+            cap.rights,
         );
         self.insert_at(dst_slot, frame_cap, Some(parent_idx))
     }
@@ -1362,6 +1364,33 @@ mod tests {
             cnode.lookup(grandchild, Rights::NONE),
             Err(SysError::InvalidCapability)
         );
+    }
+
+    #[test]
+    fn retype_frame_from_attenuated_untyped_does_not_amplify_rights() {
+        let mut inv = UntypedInventory::new();
+        assert!(inv.push_raw_region(0x20_0000, PAGE_SIZE * 2));
+        let mut cnode = CNode::<16>::new();
+        let limited = Rights::READ.union(Rights::WRITE);
+        let untyped = cnode
+            .insert_root(Capability::new(
+                CapObject::Untyped { region_index: 0 },
+                limited,
+            ))
+            .expect("untyped root");
+        let frame_cap = cnode
+            .retype_frame_from(untyped, &mut inv)
+            .expect("retype frame");
+        assert_eq!(
+            cnode.lookup(frame_cap, Rights::NONE).expect("frame").rights,
+            limited
+        );
+        for missing in [Rights::EXEC, Rights::GRANT, Rights::REVOKE] {
+            assert_eq!(
+                cnode.lookup(frame_cap, missing).err(),
+                Some(SysError::InsufficientRights)
+            );
+        }
     }
 
     #[test]

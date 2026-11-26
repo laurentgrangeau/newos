@@ -833,7 +833,10 @@ pub struct FrameMappingTracker<const MAX_MAPPINGS: usize> {
     ever_written: [PhysAddr; MAX_MAPPINGS],
     ever_written_len: usize,
     /// Physical frames currently pinned for hardware DMA (`DmaMap`), preventing reclamation.
+    /// Each entry is one pin held by `dma_pin_owner[i]`; a frame stays pinned while any
+    /// owner still holds a pin on it.
     dma_pinned: [PhysAddr; MAX_MAPPINGS],
+    dma_pin_owner: [u8; MAX_MAPPINGS],
     dma_pinned_len: usize,
 }
 
@@ -863,20 +866,27 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
             ever_written: [PhysAddr::new(0); MAX_MAPPINGS],
             ever_written_len: 0,
             dma_pinned: [PhysAddr::new(0); MAX_MAPPINGS],
+            dma_pin_owner: [0; MAX_MAPPINGS],
             dma_pinned_len: 0,
         }
     }
 
     /// Record that `phys` has been mapped writable (enforcing W^X across time).
+    ///
+    /// # Errors
+    /// Returns [`SysError::OutOfMemory`] if the history is full. The caller must then refuse
+    /// the writable mapping: a write that is not remembered could later be made executable.
     #[inline]
-    pub fn mark_ever_written(&mut self, phys: PhysAddr) {
+    pub fn mark_ever_written(&mut self, phys: PhysAddr) -> Result<(), SysError> {
         if self.was_ever_written(phys) {
-            return;
+            return Ok(());
         }
-        if self.ever_written_len < MAX_MAPPINGS {
-            self.ever_written[self.ever_written_len] = phys;
-            self.ever_written_len += 1;
+        if self.ever_written_len >= MAX_MAPPINGS {
+            return Err(SysError::OutOfMemory);
         }
+        self.ever_written[self.ever_written_len] = phys;
+        self.ever_written_len += 1;
+        Ok(())
     }
 
     /// Return `true` if `phys` has been mapped writable since its last zero-and-reclaim.
@@ -907,36 +917,57 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
         }
     }
 
-    /// Pin `phys` for active DMA (`DmaMap`), preventing physical frame reclamation while pinned.
+    fn dma_pin_index(&self, phys: PhysAddr, owner: u8) -> Option<usize> {
+        (0..self.dma_pinned_len)
+            .find(|&i| self.dma_pinned[i] == phys && self.dma_pin_owner[i] == owner)
+    }
+
+    fn remove_dma_pin_at(&mut self, index: usize) {
+        self.dma_pinned_len -= 1;
+        self.dma_pinned[index] = self.dma_pinned[self.dma_pinned_len];
+        self.dma_pin_owner[index] = self.dma_pin_owner[self.dma_pinned_len];
+    }
+
+    /// Pin `phys` for active DMA (`DmaMap`) on behalf of `owner`, preventing physical frame
+    /// reclamation while any owner's pin remains. Pinning the same frame twice for the same
+    /// owner is a no-op.
     ///
     /// # Errors
     /// Returns [`SysError::OutOfMemory`] if the DMA-pin table is at capacity (`MAX_MAPPINGS`).
     #[inline]
-    pub fn pin_dma(&mut self, phys: PhysAddr) -> Result<(), SysError> {
-        if self.is_dma_pinned(phys) {
+    pub fn pin_dma(&mut self, phys: PhysAddr, owner: u8) -> Result<(), SysError> {
+        if self.dma_pin_index(phys, owner).is_some() {
             return Ok(());
         }
         if self.dma_pinned_len >= MAX_MAPPINGS {
             return Err(SysError::OutOfMemory);
         }
         self.dma_pinned[self.dma_pinned_len] = phys;
+        self.dma_pin_owner[self.dma_pinned_len] = owner;
         self.dma_pinned_len += 1;
         Ok(())
     }
 
-    /// Unpin `phys` from DMA (`DmaUnmap`).
+    /// Drop `owner`'s pin on `phys` (`DmaUnmap`). Returns `false` if `owner` held none. Pins
+    /// held by other owners are untouched.
     #[inline]
-    pub fn unpin_dma(&mut self, phys: PhysAddr) -> bool {
-        let mut i = 0;
-        while i < self.dma_pinned_len {
-            if self.dma_pinned[i] == phys {
-                self.dma_pinned_len -= 1;
-                self.dma_pinned[i] = self.dma_pinned[self.dma_pinned_len];
-                return true;
+    pub fn unpin_dma(&mut self, phys: PhysAddr, owner: u8) -> bool {
+        match self.dma_pin_index(phys, owner) {
+            Some(index) => {
+                self.remove_dma_pin_at(index);
+                true
             }
-            i += 1;
+            None => false,
         }
-        false
+    }
+
+    /// Drop one pin held by `owner`, returning the frame and whether another owner still pins
+    /// it. Call repeatedly until `None` to release everything a torn-down owner had pinned.
+    pub fn release_one_dma_pin_of(&mut self, owner: u8) -> Option<(PhysAddr, bool)> {
+        let index = (0..self.dma_pinned_len).find(|&i| self.dma_pin_owner[i] == owner)?;
+        let phys = self.dma_pinned[index];
+        self.remove_dma_pin_at(index);
+        Some((phys, self.is_dma_pinned(phys)))
     }
 
     /// Return `true` if `phys` is currently pinned for hardware DMA.
@@ -991,7 +1022,8 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
     ///
     /// # Errors
     /// - [`SysError::InvalidArgument`] if both `writable` and `executable` are `true`.
-    /// - [`SysError::OutOfMemory`] if the reverse-mapping table is full.
+    /// - [`SysError::OutOfMemory`] if the reverse-mapping table is full, or if `writable` and
+    ///   the write history is full.
     #[inline]
     pub fn record_with_flags(
         &mut self,
@@ -1007,6 +1039,10 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
         if self.len >= MAX_MAPPINGS {
             return Err(SysError::OutOfMemory);
         }
+        if writable {
+            // Fail closed: a writable mapping whose write cannot be remembered is refused.
+            self.mark_ever_written(phys)?;
+        }
         self.entries[self.len] = FrameMapping {
             vspace_root,
             virt,
@@ -1015,9 +1051,6 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
             executable,
         };
         self.len += 1;
-        if writable {
-            self.mark_ever_written(phys);
-        }
         Ok(())
     }
 
@@ -1485,10 +1518,106 @@ mod audit_memory_tests {
         let mut tracker = FrameMappingTracker::<16>::new();
         let pa = PhysAddr::new(0x30_0000);
         assert!(!tracker.is_dma_pinned(pa));
-        tracker.pin_dma(pa).unwrap();
+        tracker.pin_dma(pa, 2).unwrap();
         assert!(tracker.is_dma_pinned(pa));
-        assert!(tracker.unpin_dma(pa));
+        assert!(tracker.unpin_dma(pa, 2));
         assert!(!tracker.is_dma_pinned(pa));
+        assert!(!tracker.unpin_dma(pa, 2));
+    }
+
+    #[test]
+    fn dma_pin_survives_until_every_owner_has_unpinned() {
+        let mut tracker = FrameMappingTracker::<16>::new();
+        let pa = PhysAddr::new(0x30_0000);
+        tracker.pin_dma(pa, 2).unwrap();
+        tracker.pin_dma(pa, 3).unwrap();
+        // Pinning again for the same owner does not add a second pin.
+        tracker.pin_dma(pa, 2).unwrap();
+        // One owner unpinning must not release the frame for the other.
+        assert!(tracker.unpin_dma(pa, 2));
+        assert!(tracker.is_dma_pinned(pa));
+        // An owner cannot drop a pin it does not hold.
+        assert!(!tracker.unpin_dma(pa, 2));
+        assert!(!tracker.unpin_dma(pa, 4));
+        assert!(tracker.is_dma_pinned(pa));
+        assert!(tracker.unpin_dma(pa, 3));
+        assert!(!tracker.is_dma_pinned(pa));
+    }
+
+    #[test]
+    fn releasing_an_owners_pins_reports_frames_still_pinned_by_others() {
+        let mut tracker = FrameMappingTracker::<16>::new();
+        let shared = PhysAddr::new(0x30_0000);
+        let private = PhysAddr::new(0x31_0000);
+        tracker.pin_dma(shared, 2).unwrap();
+        tracker.pin_dma(shared, 3).unwrap();
+        tracker.pin_dma(private, 2).unwrap();
+
+        let mut released = [None, None, None];
+        let mut n = 0;
+        while let Some(entry) = tracker.release_one_dma_pin_of(2) {
+            released[n] = Some(entry);
+            n += 1;
+        }
+        assert_eq!(n, 2);
+        assert!(released.contains(&Some((shared, true))));
+        assert!(released.contains(&Some((private, false))));
+        assert!(tracker.is_dma_pinned(shared));
+        assert!(!tracker.is_dma_pinned(private));
+        assert_eq!(tracker.release_one_dma_pin_of(2), None);
+        // The pin table has room again for exactly what was released.
+        for i in 0..15u64 {
+            tracker
+                .pin_dma(PhysAddr::new(0x40_0000 + i * PAGE_SIZE), 2)
+                .unwrap();
+        }
+        assert_eq!(
+            tracker.pin_dma(PhysAddr::new(0x50_0000), 2),
+            Err(SysError::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn write_history_fails_closed_when_full() {
+        let mut tracker = FrameMappingTracker::<4>::new();
+        let root = PhysAddr::new(0x10_0000);
+        // Write to four frames and unmap each: the mappings go, the write history stays.
+        for i in 0..4u64 {
+            let va = VirtAddr::new_page_aligned(0x40_0000 + i * PAGE_SIZE).unwrap();
+            let pa = PhysAddr::new(0x20_0000 + i * PAGE_SIZE);
+            tracker
+                .record_with_access(root, va, pa, PageAccess::ReadWrite)
+                .unwrap();
+            assert_eq!(tracker.remove(root, va), Some(pa));
+        }
+        assert_eq!(tracker.count(), 0);
+        // A fifth frame cannot be remembered, so its writable mapping must be refused...
+        let va = VirtAddr::new_page_aligned(0x50_0000).unwrap();
+        let fifth = PhysAddr::new(0x30_0000);
+        assert_eq!(
+            tracker.record_with_access(root, va, fifth, PageAccess::ReadWrite),
+            Err(SysError::OutOfMemory)
+        );
+        assert_eq!(tracker.count(), 0);
+        // ...which is what keeps it from being remapped executable after an unrecorded write.
+        assert!(!tracker.was_ever_written(fifth));
+        // Frames already in the history can still be mapped writable again, and read-only or
+        // executable mappings of clean frames are unaffected.
+        let first = PhysAddr::new(0x20_0000);
+        tracker
+            .record_with_access(root, va, first, PageAccess::ReadWrite)
+            .unwrap();
+        assert!(tracker.conflicts_wx_access(first, PageAccess::ReadExecute));
+        let va2 = VirtAddr::new_page_aligned(0x51_0000).unwrap();
+        tracker
+            .record_with_access(root, va2, fifth, PageAccess::ReadExecute)
+            .unwrap();
+        // Reclaiming a frame frees its history slot.
+        tracker.clear_ever_written(PhysAddr::new(0x20_1000));
+        let va3 = VirtAddr::new_page_aligned(0x52_0000).unwrap();
+        tracker
+            .record_with_access(root, va3, PhysAddr::new(0x60_0000), PageAccess::ReadWrite)
+            .unwrap();
     }
 
     #[test]

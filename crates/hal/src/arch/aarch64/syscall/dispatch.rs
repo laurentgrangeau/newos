@@ -25,7 +25,7 @@ use super::lifecycle::{
 use super::mem_ops::{
     handle_debug_write, handle_dma_cache_op, handle_dma_map, handle_dma_unmap, handle_frame_map,
     handle_map_page, handle_mmio_map, handle_mmio_read32, handle_mmio_write32, handle_unmap_page,
-    handle_virt_to_phys,
+    handle_virt_to_phys, zero_and_reclaim,
 };
 use super::{
     CNTV_CTL_ISTATUS, DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, PREEMPT_PENDING,
@@ -333,24 +333,17 @@ fn handle_ipc_recv(cur_pd: usize, a0: u64, ipc_badge_out: &mut u64) -> Result<u6
 }
 
 #[allow(clippy::significant_drop_tightening)] // Lock hierarchy requires holding `DOMAINS -> IPC_STATE`.
-fn handle_cap_delete(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysError> {
-    let hhdm = HHDM_OFFSET.load(Ordering::Acquire);
+fn handle_cap_delete(cur_pd: usize, a0: u64) -> Result<u64, SysError> {
     // Lock order: DOMAINS -> IPC_STATE -> RUNTIME_UNTYPED -> FRAME_MAPPINGS.
     let mut table = DOMAINS.lock();
     let mut ipc = IPC_STATE.lock();
     ipc.cap_delete_for_with_frame_reclaim_cb(cur_pd, CapId::new(a0), |phys, can_reclaim| {
         // Reclaim physical frame if this was the last Frame capability and no
         // virtual mappings remain (`M3`).
-        if can_reclaim {
+        if can_reclaim && let Ok(f) = PhysFrame::from_aligned(phys) {
             let mut untyped = RUNTIME_UNTYPED.lock();
-            let mappings = FRAME_MAPPINGS.lock();
-            if !mappings.has_mapping_for_phys(phys)
-                && let Ok(f) = PhysFrame::from_aligned(phys)
-            {
-                let vs = paging::Aarch64VSpace::from_root_phys(cur_ttbr0, hhdm);
-                vs.zero_frame(&f);
-                let _ = untyped.reclaim_frame(f);
-            }
+            let mut mappings = FRAME_MAPPINGS.lock();
+            let _ = zero_and_reclaim(&mut untyped, &mut mappings, f);
         }
     })?;
     // Deleting the last capability to an endpoint or notification strands whoever is blocked
@@ -361,7 +354,7 @@ fn handle_cap_delete(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysE
 }
 
 #[allow(clippy::significant_drop_tightening)] // Lock hierarchy requires holding `DOMAINS -> IPC_STATE`.
-fn handle_cap_revoke(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysError> {
+fn handle_cap_revoke(cur_pd: usize, a0: u64) -> Result<u64, SysError> {
     let hhdm = HHDM_OFFSET.load(Ordering::Acquire);
     // Lock order: DOMAINS -> IPC_STATE -> RUNTIME_UNTYPED -> FRAME_MAPPINGS.
     let mut table = DOMAINS.lock();
@@ -385,16 +378,9 @@ fn handle_cap_revoke(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysE
             if can_reclaim {
                 // Lock order: IPC_STATE (held) -> RUNTIME_UNTYPED -> FRAME_MAPPINGS.
                 let mut untyped = RUNTIME_UNTYPED.lock();
-                let mappings_guard = FRAME_MAPPINGS.lock();
-                if !mappings_guard.has_mapping_for_phys(phys) {
-                    let vs = paging::Aarch64VSpace::from_root_phys(cur_ttbr0, hhdm);
-                    if let Some(f) = reclaimed_frame {
-                        vs.zero_frame(&f);
-                        let _ = untyped.reclaim_frame(f);
-                    } else if let Ok(f) = PhysFrame::from_aligned(phys) {
-                        vs.zero_frame(&f);
-                        let _ = untyped.reclaim_frame(f);
-                    }
+                let mut mappings_guard = FRAME_MAPPINGS.lock();
+                if let Some(f) = reclaimed_frame.or_else(|| PhysFrame::from_aligned(phys).ok()) {
+                    let _ = zero_and_reclaim(&mut untyped, &mut mappings_guard, f);
                 }
             }
         })?;
@@ -835,8 +821,8 @@ fn dispatch_syscall(
         SyscallNumber::CapMint => handle_cap_mint(cur_pd, a0, a1, a2, a3),
         SyscallNumber::CapCopy => handle_cap_copy(cur_pd, a0, a1),
         SyscallNumber::CapMove => handle_cap_move(cur_pd, a0, a1),
-        SyscallNumber::CapDelete => handle_cap_delete(cur_pd, cur_ttbr0, a0),
-        SyscallNumber::CapRevoke => handle_cap_revoke(cur_pd, cur_ttbr0, a0),
+        SyscallNumber::CapDelete => handle_cap_delete(cur_pd, a0),
+        SyscallNumber::CapRevoke => handle_cap_revoke(cur_pd, a0),
         SyscallNumber::CapGrant => handle_cap_grant(cur_pd, a0, a1, a2, a3),
         SyscallNumber::SetPriority => handle_set_priority(cur_pd, a0, a1),
         SyscallNumber::MapPage => handle_map_page(cur_pd, cur_ttbr0, a0, a1, a2, parse_rights),

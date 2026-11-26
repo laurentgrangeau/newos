@@ -52,6 +52,8 @@ pub(super) static SYS_INFO_PACKED: AtomicU64 = AtomicU64::new(0);
 pub(super) static TIMER_TICK_INTERVAL: AtomicU64 = AtomicU64::new(625_000);
 pub(super) static SYSCALL_TICK_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(super) static PREEMPT_PENDING: AtomicBool = AtomicBool::new(false);
+/// Frames that were freed but could not be kept because the free-frame cache was full.
+pub(super) static LOST_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 static DOMAINS: IrqSpinLock<domain::DomainTable> = IrqSpinLock::new(domain::DomainTable::new());
 pub(super) static IPC_STATE: IrqSpinLock<KernelIpcState> = IrqSpinLock::new(KernelIpcState::new());
