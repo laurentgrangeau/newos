@@ -41,7 +41,9 @@ const GICC_CTLR: usize = 0x000;
 const GICC_PMR: usize = 0x004;
 const GICC_IAR: usize = 0x00C;
 const GICC_EOIR: usize = 0x010;
-const SPURIOUS_IRQ: u32 = 1023;
+/// Lowest special interrupt ID. `GICC_IAR` values 1020..=1023 never name a real interrupt
+/// and must not be dispatched or written to `GICC_EOIR`.
+const SPURIOUS_IRQ: u32 = 1020;
 
 // BCM2712 MIP (MSI-X Interrupt Peripheral, physical base `0x10_0013_0000`)
 const MIP_INT_CFGL_HOST: usize = 0x20;

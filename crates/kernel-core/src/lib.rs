@@ -11,6 +11,7 @@ pub mod cspace;
 #[cfg(feature = "userspace")]
 pub mod elf;
 pub mod ipc;
+pub mod layout;
 pub mod memory;
 pub mod sched;
 
