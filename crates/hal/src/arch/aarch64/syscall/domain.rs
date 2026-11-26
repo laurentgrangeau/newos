@@ -6,6 +6,7 @@ use core::sync::atomic::Ordering;
 use newos_abi::{NOTIFY_WAIT_TIMEOUT, ShutdownStatus, SysError};
 use newos_kernel_core::DomainRole;
 use newos_kernel_core::ipc::{KernelIpcState, MAX_ENDPOINTS};
+use newos_kernel_core::reply::{ReplyRight, ReplyTable};
 use newos_kernel_core::sched::Scheduler;
 
 use super::arch_state::{
@@ -84,8 +85,6 @@ pub(super) struct ActiveDomain {
     pub(super) ttbr0: u64,
     pub(super) wait: WaitState,
     pub(super) exec: ExecutionState,
-    /// Single-use implicit Reply capability minted on `IpcCall` rendezvous, consumed on `IpcReplyRecv`.
-    pub(super) reply_target: Option<usize>,
     pub(super) fault_handler: Option<FaultHandler>,
     pub(super) shadow_sp: u64,
     pub(super) tpidr_el0: u64,
@@ -96,6 +95,9 @@ pub(super) struct ActiveDomain {
 pub(super) struct DomainTable {
     pub(super) domains: [Option<ActiveDomain>; MAX_DOMAINS],
     pub(super) sched: Scheduler<MAX_DOMAINS>,
+    /// Single-use reply rights minted when a server receives an `IpcCall`, plus each slot's
+    /// incarnation counter. Consumed on `IpcReplyRecv`.
+    pub(super) replies: ReplyTable<MAX_DOMAINS>,
     recv_waiters: [u8; MAX_ENDPOINTS],
     pub(super) last_fault: [Option<FaultRecord>; MAX_DOMAINS],
     pub(super) count: usize,
@@ -107,6 +109,7 @@ impl DomainTable {
         Self {
             domains: [None; MAX_DOMAINS],
             sched: Scheduler::new(),
+            replies: ReplyTable::new(),
             recv_waiters: [0; MAX_ENDPOINTS],
             last_fault: [None; MAX_DOMAINS],
             count: 0,
@@ -152,26 +155,68 @@ impl DomainTable {
         }
     }
 
-    /// Mint single-use Reply capability on `server` pointing exclusively to `client`,
-    /// failing and waking any stranded previous caller (`H3`/`M19`).
+    /// Endpoint `pd_id` is blocked on waiting for a reply, if it is waiting for one.
     #[inline]
-    pub(super) fn replace_reply_target(&mut self, server: usize, client: usize) {
-        let prev = self
-            .domains
-            .get_mut(server)
-            .and_then(Option::as_mut)
-            .and_then(|s| s.reply_target.replace(client));
-        if let Some(prev_client) = prev
-            && prev_client != client
-            && let Some(prev_dom) = self.domains.get_mut(prev_client).and_then(Option::as_mut)
-            && matches!(prev_dom.wait, WaitState::WaitingReply { .. })
-        {
-            prev_dom.frame.x[0] = SysError::InvalidCapability as u64;
-            prev_dom.frame.x[1] = 0;
-            prev_dom.frame.x[2] = 0;
-            self.set_wait_state(prev_client, WaitState::Runnable);
-            let _ = self.sched.wake_slot(prev_client);
+    pub(super) fn reply_wait_ep(&self, pd_id: usize) -> Option<u32> {
+        match self.domains.get(pd_id).and_then(Option::as_ref)?.wait {
+            WaitState::WaitingReply { ep_id } => Some(ep_id),
+            _ => None,
         }
+    }
+
+    /// Fail `pd_id`'s pending call with `InvalidCapability` and make it runnable, dropping any
+    /// reply right that names it. Returns `false` if it was not waiting for a reply.
+    pub(super) fn fail_waiting_caller(&mut self, pd_id: usize) -> bool {
+        let Some(dom) = self.domains.get_mut(pd_id).and_then(Option::as_mut) else {
+            return false;
+        };
+        if !matches!(dom.wait, WaitState::WaitingReply { .. }) {
+            return false;
+        }
+        dom.frame.x[0] = SysError::InvalidCapability as u64;
+        dom.frame.x[1] = 0;
+        dom.frame.x[2] = 0;
+        self.replies.forget_client(pd_id);
+        self.set_wait_state(pd_id, WaitState::Runnable);
+        let _ = self.sched.wake_slot(pd_id);
+        true
+    }
+
+    /// Fail the caller named by a reply right that can no longer be exercised, if that caller
+    /// is still waiting on the call the right was for.
+    pub(super) fn fail_reply_right(&mut self, right: ReplyRight) {
+        if self.reply_wait_ep(right.client) == Some(right.ep_id) {
+            let _ = self.fail_waiting_caller(right.client);
+        }
+    }
+
+    /// Give `server` the single-use right to answer the call `client` is blocked on at
+    /// `ep_id`, failing and waking any caller whose unanswered right this displaces
+    /// (`H3`/`M19`). Does nothing unless `client` is waiting for a reply on `ep_id`: a stale
+    /// buffered call from a caller that has since moved on confers no right.
+    #[inline]
+    pub(super) fn replace_reply_target(&mut self, server: usize, client: usize, ep_id: u32) {
+        if self.reply_wait_ep(client) != Some(ep_id) {
+            return;
+        }
+        if let Some(displaced) = self.replies.grant(server, client, ep_id)
+            && displaced.client != client
+        {
+            self.fail_reply_right(displaced);
+        }
+    }
+
+    /// Consume `server`'s reply right, returning the caller to answer if it is the same
+    /// incarnation and still waiting on the call the right was minted for.
+    #[inline]
+    pub(super) fn redeem_reply(&mut self, server: usize) -> Option<usize> {
+        let domains = &self.domains;
+        self.replies.redeem(server, |client| {
+            match domains.get(client).and_then(Option::as_ref)?.wait {
+                WaitState::WaitingReply { ep_id } => Some(ep_id),
+                _ => None,
+            }
+        })
     }
 
     /// Block `cur_pd` in the scheduler and either context-switch to another runnable domain

@@ -33,6 +33,7 @@ use crate::arch::aarch64::paging::{self, ReclaimedFrameKind};
 #[cfg(feature = "userspace")]
 use crate::arch::aarch64::serial;
 use crate::arch::aarch64::smp;
+use newos_kernel_core::ipc::KernelIpcState;
 
 #[cfg(feature = "userspace")]
 const MAX_SUPERVISOR_RESPAWNS: u64 = 5;
@@ -155,6 +156,38 @@ fn quiesce_virtio_dma(dying_role: DomainRole) {
     }
 }
 
+/// Fail every domain blocked on an endpoint or notification that can no longer complete:
+/// a caller whose endpoint has no receiver left, a receiver or waiter whose object has no
+/// capability left. A failed caller's buffered call is removed from its endpoint and every
+/// reply right naming it is dropped, so nothing can later answer a call it is no longer
+/// waiting on. Caller MUST hold `DOMAINS -> IPC_STATE`.
+pub(super) fn fail_orphaned_waiters(table: &mut DomainTable, ipc: &mut KernelIpcState) {
+    for pd_id in 0..MAX_DOMAINS {
+        let Some(wait) = table.domains[pd_id].map(|d| d.wait) else {
+            continue;
+        };
+        let orphaned = match wait {
+            WaitState::WaitingReply { ep_id } => !ipc.has_live_endpoint_server(ep_id),
+            WaitState::WaitingRecv { ep_id } => !ipc.has_live_endpoint_cap(ep_id),
+            WaitState::WaitingNotif { notif_id, .. } => !ipc.has_live_notif_cap(notif_id),
+            WaitState::Runnable | WaitState::Sleeping { .. } => false,
+        };
+        if !orphaned {
+            continue;
+        }
+        if matches!(wait, WaitState::WaitingReply { .. }) {
+            ipc.clear_buffered_calls_from(pd_id);
+            let _ = table.fail_waiting_caller(pd_id);
+        } else if let Some(dom) = table.domains[pd_id].as_mut() {
+            dom.frame.x[0] = SysError::InvalidCapability as u64;
+            dom.frame.x[1] = 0;
+            dom.frame.x[2] = 0;
+            table.set_wait_state(pd_id, WaitState::Runnable);
+            let _ = table.sched.wake_slot(pd_id);
+        }
+    }
+}
+
 /// Tear down an exiting or fatally faulting non-root protection domain (`M4`):
 /// wake any waiting reply caller, unmap & reclaim its tracked mappings, clear its `CSpace`,
 /// and recycle its scheduler & domain slot. Caller MUST hold `DOMAINS` lock.
@@ -164,15 +197,10 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
     let Some(dying) = table.domains.get_mut(pd_id).and_then(Option::take) else {
         return;
     };
-    if let Some(client) = dying.reply_target
-        && let Some(client_dom) = table.domains.get_mut(client).and_then(Option::as_mut)
-        && matches!(client_dom.wait, WaitState::WaitingReply { .. })
-    {
-        client_dom.frame.x[0] = SysError::InvalidCapability as u64;
-        client_dom.frame.x[1] = 0;
-        client_dom.frame.x[2] = 0;
-        table.set_wait_state(client, WaitState::Runnable);
-        let _ = table.sched.wake_slot(client);
+    // Start a new incarnation of this slot: reply rights naming the dead domain as a caller
+    // are dropped, and the caller it still owed a reply (if any) is failed.
+    if let Some(owed) = table.replies.retire(pd_id) {
+        table.fail_reply_right(owed);
     }
 
     let ttbr0 = dying.ttbr0;
@@ -235,24 +263,7 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
     drop(untyped);
 
     // Wake any peers blocked on endpoints/notifications that lost their server or last cap (`M19`).
-    for other in 0..MAX_DOMAINS {
-        let Some(other_dom) = table.domains[other].as_mut() else {
-            continue;
-        };
-        let blocked_dead = match other_dom.wait {
-            WaitState::WaitingReply { ep_id } => !ipc.has_live_endpoint_server(ep_id),
-            WaitState::WaitingRecv { ep_id } => !ipc.has_live_endpoint_cap(ep_id),
-            WaitState::WaitingNotif { notif_id, .. } => !ipc.has_live_notif_cap(notif_id),
-            WaitState::Runnable | WaitState::Sleeping { .. } => false,
-        };
-        if blocked_dead {
-            other_dom.frame.x[0] = SysError::InvalidCapability as u64;
-            other_dom.frame.x[1] = 0;
-            other_dom.frame.x[2] = 0;
-            table.set_wait_state(other, WaitState::Runnable);
-            let _ = table.sched.wake_slot(other);
-        }
-    }
+    fail_orphaned_waiters(table, &mut ipc);
     // If `ssh-pd` died (panic or hardware fault), immediately notify `key-pd` and `net-pd`
     // via `RING_PEER_RESET_BIT` so `key-pd` closes `BOOTSTRAP_AUTH_GATE_EP` fail-closed (`M13`).
     if dying_role == DomainRole::Ssh {
@@ -331,6 +342,11 @@ pub(super) fn respawn_supervisor_fresh_vspace(frame: &mut TrapFrame) -> bool {
     {
         // Lock order: DOMAINS -> IPC_STATE -> RUNTIME_UNTYPED -> FRAME_MAPPINGS.
         let mut table = DOMAINS.lock();
+        // The old supervisor image is gone: whoever it owed a reply is failed, and no reply
+        // right minted for one of its calls can reach the new image.
+        if let Some(owed) = table.replies.retire(0) {
+            table.fail_reply_right(owed);
+        }
         let Some(sup) = table.domains[0].as_mut() else {
             return false;
         };
@@ -344,6 +360,7 @@ pub(super) fn respawn_supervisor_fresh_vspace(frame: &mut TrapFrame) -> bool {
         table.set_wait_state(0, WaitState::Runnable);
 
         let mut ipc = IPC_STATE.lock();
+        ipc.clear_buffered_calls_from(0);
         let _ = ipc.bind_bootstrap_vspace(0, new_root);
         let _ = ipc.notify_signal_id(1, newos_abi::supervisor_notif::SUPERVISOR_RESPAWNED_BIT);
 

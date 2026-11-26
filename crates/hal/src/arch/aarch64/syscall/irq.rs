@@ -56,13 +56,16 @@ pub(super) const fn irq_table_index(irq: u16, controller: IrqController) -> Opti
     }
 }
 
-/// Unbind and mask any `IRQ_TABLE` entries whose `IrqHandler` capability is no longer live.
+/// Unbind and mask any `IRQ_TABLE` entries whose `IrqHandler` capability is no longer live, or
+/// whose target notification has no capability left. A binding must not outlive the
+/// notification it signals: the ID can be recycled for an unrelated object.
 /// Caller holds `IPC_STATE` (or invokes independently); `IRQ_TABLE` is a leaf lock.
 pub(super) fn cleanup_orphaned_irqs(ipc: &KernelIpcState) {
     let mut table = IRQ_TABLE.lock();
     for slot in table.iter_mut() {
         if let Some(binding) = *slot
-            && !ipc.has_live_irq_cap(binding.irq, binding.controller)
+            && (!ipc.has_live_irq_cap(binding.irq, binding.controller)
+                || !ipc.has_live_notif_cap(binding.notif_id))
         {
             *slot = None;
             match binding.controller {

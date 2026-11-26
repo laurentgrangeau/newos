@@ -19,8 +19,8 @@ use super::domain::{
 };
 use super::irq::{IRQ_TABLE, IrqBinding, cleanup_orphaned_irqs, irq_table_index};
 use super::lifecycle::{
-    handle_domain_destroy, handle_domain_get_fault_info, handle_domain_respawn,
-    respawn_supervisor_fresh_vspace, teardown_domain_locked,
+    fail_orphaned_waiters, handle_domain_destroy, handle_domain_get_fault_info,
+    handle_domain_respawn, respawn_supervisor_fresh_vspace, teardown_domain_locked,
 };
 use super::mem_ops::{
     handle_debug_write, handle_dma_cache_op, handle_dma_map, handle_dma_unmap, handle_frame_map,
@@ -28,9 +28,9 @@ use super::mem_ops::{
     handle_virt_to_phys,
 };
 use super::{
-    CNTV_CTL_ISTATUS, DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, MAX_DOMAINS,
-    PREEMPT_PENDING, RUNTIME_UNTYPED, SYS_INFO_PACKED, SYSCALL_TICK_COUNTER, TIMER_TICK_INTERVAL,
-    USER_ADDR_LIMIT, YIELD_COUNTER, current_cpu_idx,
+    CNTV_CTL_ISTATUS, DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, PREEMPT_PENDING,
+    RUNTIME_UNTYPED, SYS_INFO_PACKED, SYSCALL_TICK_COUNTER, TIMER_TICK_INTERVAL, USER_ADDR_LIMIT,
+    YIELD_COUNTER, current_cpu_idx,
 };
 use crate::arch::aarch64::{gic, paging, serial, smp, system_off};
 
@@ -127,19 +127,6 @@ fn handle_el0_fault(frame: &mut TrapFrame, esr: u64, ec: u64) {
             let mut ipc = IPC_STATE.lock();
             let _ = ipc.notify_signal_id(1, 1u64 << (cur_pd & 63));
             let _ = wake_notif_waiter_locked(&mut table, &mut ipc, 1);
-            if table.sched.ready_count() == 0 {
-                ipc.drain_buffered_call_senders(|client| {
-                    if let Some(client_dom) = table.domains.get_mut(client).and_then(Option::as_mut)
-                        && matches!(client_dom.wait, WaitState::WaitingReply { .. })
-                    {
-                        client_dom.frame.x[0] = SysError::InvalidCapability as u64;
-                        client_dom.frame.x[1] = 0;
-                        client_dom.frame.x[2] = 0;
-                        table.set_wait_state(client, WaitState::Runnable);
-                        let _ = table.sched.wake_slot(client);
-                    }
-                });
-            }
         }
         smp::wake_idle_aps();
         if let Some(next) = table.pick_next_runnable(cur_pd) {
@@ -217,8 +204,8 @@ fn handle_ipc_call(
         // failing and waking any stranded previous caller (`M19`).
         set_ipc_return(&mut server_dom.frame, a1, badge);
         table.set_wait_state(server, WaitState::Runnable);
-        table.replace_reply_target(server, cur_pd);
         table.set_wait_state(cur_pd, WaitState::WaitingReply { ep_id });
+        table.replace_reply_target(server, cur_pd, ep_id);
         let _ = table.sched.block_slot(cur_pd);
         let _ = table.sched.wake_slot(server);
         context_switch(&mut table, cur_pd, server, frame);
@@ -280,12 +267,10 @@ fn handle_ipc_reply_recv(
     };
     let mut fastpath_client = None;
     if a2 != 0 {
-        let reply_client = table.domains[cur_pd]
-            .as_mut()
-            .and_then(|d| d.reply_target.take());
-        if let Some(client) = reply_client
+        // The reply right is single-use and is honoured only for the same incarnation of
+        // the caller, still blocked on the call it was minted for.
+        if let Some(client) = table.redeem_reply(cur_pd)
             && let Some(client_dom) = table.domains.get_mut(client).and_then(Option::as_mut)
-            && matches!(client_dom.wait, WaitState::WaitingReply { .. })
         {
             set_ipc_return(&mut client_dom.frame, a1, badge);
             table.set_wait_state(client, WaitState::Runnable);
@@ -295,16 +280,10 @@ fn handle_ipc_reply_recv(
     }
     match ipc.ipc_recv_resolved(ep_id) {
         Ok((msg, sender_pid)) => {
-            if let Some(caller) = sender_pid
-                && table
-                    .domains
-                    .get(caller)
-                    .and_then(|d| *d)
-                    .is_some_and(|d| matches!(d.wait, WaitState::WaitingReply { .. }))
-            {
+            if let Some(caller) = sender_pid {
                 // Never silently overwrite an unanswered reply target (`H3`):
                 // fail-and-wake any stranded previous caller first.
-                table.replace_reply_target(cur_pd, caller);
+                table.replace_reply_target(cur_pd, caller, ep_id);
             }
             *ipc_badge_out = msg.badge;
             Some(Ok(msg.payload))
@@ -337,8 +316,27 @@ fn handle_ipc_reply_recv(
     }
 }
 
+/// Receive a buffered message without replying. If the message was a call, the receiver gains
+/// the same single-use reply right `IpcReplyRecv` would have given it, so the caller can still
+/// be answered instead of blocking forever.
+#[allow(clippy::significant_drop_tightening)] // Lock hierarchy requires holding `DOMAINS -> IPC_STATE`.
+fn handle_ipc_recv(cur_pd: usize, a0: u64, ipc_badge_out: &mut u64) -> Result<u64, SysError> {
+    let mut table = DOMAINS.lock();
+    let mut ipc = IPC_STATE.lock();
+    let (ep_id, _) = ipc.lookup_endpoint_for(cur_pd, CapId::new(a0), Rights::READ)?;
+    let (msg, sender_pid) = ipc.ipc_recv_resolved(ep_id)?;
+    if let Some(caller) = sender_pid {
+        table.replace_reply_target(cur_pd, caller, ep_id);
+    }
+    *ipc_badge_out = msg.badge;
+    Ok(msg.payload)
+}
+
+#[allow(clippy::significant_drop_tightening)] // Lock hierarchy requires holding `DOMAINS -> IPC_STATE`.
 fn handle_cap_delete(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysError> {
     let hhdm = HHDM_OFFSET.load(Ordering::Acquire);
+    // Lock order: DOMAINS -> IPC_STATE -> RUNTIME_UNTYPED -> FRAME_MAPPINGS.
+    let mut table = DOMAINS.lock();
     let mut ipc = IPC_STATE.lock();
     ipc.cap_delete_for_with_frame_reclaim_cb(cur_pd, CapId::new(a0), |phys, can_reclaim| {
         // Reclaim physical frame if this was the last Frame capability and no
@@ -355,6 +353,9 @@ fn handle_cap_delete(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysE
             }
         }
     })?;
+    // Deleting the last capability to an endpoint or notification strands whoever is blocked
+    // on it, exactly as revocation and teardown do.
+    fail_orphaned_waiters(&mut table, &mut ipc);
     cleanup_orphaned_irqs(&ipc);
     Ok(0)
 }
@@ -397,26 +398,8 @@ fn handle_cap_revoke(cur_pd: usize, cur_ttbr0: u64, a0: u64) -> Result<u64, SysE
                 }
             }
         })?;
-    // Wake any threads blocked on endpoints or notifications that no longer have any live capability (`M5`).
-    for pd_id in 0..MAX_DOMAINS {
-        let Some(dom) = table.domains[pd_id].as_mut() else {
-            continue;
-        };
-        let blocked_gone = match dom.wait {
-            WaitState::WaitingReply { ep_id } | WaitState::WaitingRecv { ep_id } => {
-                !ipc.has_live_endpoint_cap(ep_id)
-            }
-            WaitState::WaitingNotif { notif_id, .. } => !ipc.has_live_notif_cap(notif_id),
-            WaitState::Runnable | WaitState::Sleeping { .. } => false,
-        };
-        if blocked_gone {
-            dom.frame.x[0] = SysError::InvalidCapability as u64;
-            dom.frame.x[1] = 0;
-            dom.frame.x[2] = 0;
-            table.set_wait_state(pd_id, WaitState::Runnable);
-            let _ = table.sched.wake_slot(pd_id);
-        }
-    }
+    // Wake any threads blocked on endpoints or notifications that can no longer complete (`M5`).
+    fail_orphaned_waiters(&mut table, &mut ipc);
     cleanup_orphaned_irqs(&ipc);
     Ok(revoked_count as u64)
 }
@@ -837,15 +820,7 @@ fn dispatch_syscall(
         SyscallNumber::NotifySignal => handle_notify_signal(cur_pd, a0, a1),
         SyscallNumber::NotifyPoll => IPC_STATE.lock().notify_poll_for(cur_pd, CapId::new(a0)),
         SyscallNumber::IpcSend => handle_ipc_send(cur_pd, a0, a1),
-        SyscallNumber::IpcRecv => {
-            IPC_STATE
-                .lock()
-                .ipc_recv_for(cur_pd, CapId::new(a0))
-                .map(|msg| {
-                    *ipc_badge_out = msg.badge;
-                    msg.payload
-                })
-        }
+        SyscallNumber::IpcRecv => handle_ipc_recv(cur_pd, a0, ipc_badge_out),
         SyscallNumber::IpcCall => return handle_ipc_call(cur_pd, a0, a1, frame),
         SyscallNumber::IpcReplyRecv => {
             return handle_ipc_reply_recv(cur_pd, a0, a1, a2, frame, ipc_badge_out);

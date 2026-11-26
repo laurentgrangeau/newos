@@ -13,6 +13,7 @@ pub mod elf;
 pub mod ipc;
 pub mod layout;
 pub mod memory;
+pub mod reply;
 pub mod sched;
 
 pub use ipc::{IpcMessage, IpcStats, KernelIpcState};

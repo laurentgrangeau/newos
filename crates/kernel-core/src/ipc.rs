@@ -18,6 +18,12 @@ const ROOT_CSPACE_SLOTS: usize = 64;
 /// Maximum number of isolated protection-domain capability spaces (`PD 0..MAX_IPC_DOMAINS`).
 pub const MAX_IPC_DOMAINS: usize = 8;
 
+/// Object id carried by `Thread` and `CNode` capabilities whose protection domain has been
+/// torn down. It is out of range for every lookup, so such a capability confers nothing, and
+/// it can never start designating whichever domain is later spawned into the reused slot.
+pub const RETIRED_DOMAIN_ID: u32 = u32::MAX;
+const _: () = assert!(RETIRED_DOMAIN_ID as usize >= MAX_IPC_DOMAINS);
+
 const _: () = assert!(MAX_ENDPOINTS <= 16);
 const _: () = assert!(MAX_ENDPOINTS_U32 as usize == MAX_ENDPOINTS);
 const _: () = assert!(MAX_NOTIFICATIONS_U32 as usize == MAX_NOTIFICATIONS);
@@ -668,7 +674,14 @@ impl KernelIpcState {
             self.root_cspace
                 .insert_root(Capability::new(thread_obj, Rights::ALL))?
         };
-        let cnode_cap = if self.root_cspace.has_live_object(cnode_obj) {
+        let retired_cnode = CapObject::CNode {
+            id: RETIRED_DOMAIN_ID,
+        };
+        let cnode_cap = if self.root_cspace.has_live_object(cnode_obj)
+            // Reuse a `CNode` capability left behind by a torn-down child instead of
+            // consuming a new slot on every respawn.
+            || self.root_cspace.retarget_objects(retired_cnode, cnode_obj, 1) == 1
+        {
             CapId::NULL
         } else {
             self.root_cspace
@@ -1331,6 +1344,33 @@ impl KernelIpcState {
         Ok(())
     }
 
+    /// Rewrite every `Thread { id: pd }` and `CNode { id: pd }` capability in every `CSpace` to
+    /// name [`RETIRED_DOMAIN_ID`], returning how many were rewritten.
+    fn retire_domain_object_caps(&mut self, pd: u32) -> usize {
+        let pairs = [
+            (
+                CapObject::Thread { id: pd },
+                CapObject::Thread {
+                    id: RETIRED_DOMAIN_ID,
+                },
+            ),
+            (
+                CapObject::CNode { id: pd },
+                CapObject::CNode {
+                    id: RETIRED_DOMAIN_ID,
+                },
+            ),
+        ];
+        let mut rewritten = 0;
+        for (from, to) in pairs {
+            rewritten += self.root_cspace.retarget_objects(from, to, usize::MAX);
+            for cn in &mut self.domain_cspaces {
+                rewritten += cn.retarget_objects(from, to, usize::MAX);
+            }
+        }
+        rewritten
+    }
+
     /// Clear all capabilities held by an exited protection domain `pd_id` (`M4`), reparenting
     /// any external CDT descendants in other domains and invoking `on_frame(phys, can_reclaim)`
     /// for any `Frame` capabilities it held.
@@ -1342,7 +1382,10 @@ impl KernelIpcState {
         pd_id: usize,
         mut on_frame: impl FnMut(PhysAddr, bool),
     ) -> Result<(), SysError> {
-        let _ = Self::validate_child_pd(pd_id)?;
+        let pd_u32 = Self::validate_child_pd(pd_id)?;
+        // Every `Thread` and `CNode` capability naming this domain, in any `CSpace`, stops
+        // designating it now, so none can act on a later domain that reuses the slot.
+        self.retire_domain_object_caps(pd_u32);
         // Reparent any cross-domain CDT children that pointed into `pd_id` before clearing.
         let mut reparents: [(usize, Option<ExternalParent>); ROOT_CSPACE_SLOTS] =
             [(0, None); ROOT_CSPACE_SLOTS];
@@ -1465,7 +1508,10 @@ impl KernelIpcState {
             return Some(id);
         }
         // Scan dynamic endpoint IDs (skipping reserved bootstrap IDs 0..=6) for any unused slot.
-        (7..MAX_ENDPOINTS_U32).find(|&id| !self.has_live_endpoint_cap(id))
+        let id = (7..MAX_ENDPOINTS_U32).find(|&id| !self.has_live_endpoint_cap(id))?;
+        // A recycled ID is a new object: it must not inherit the old one's buffered message.
+        self.endpoint_state[id as usize] = EndpointState::EMPTY;
+        Some(id)
     }
 
     /// Allocate a free notification ID (`0..MAX_NOTIFICATIONS`), recycling IDs whose capabilities
@@ -1477,7 +1523,10 @@ impl KernelIpcState {
             return Some(id);
         }
         // Scan dynamic notification IDs (skipping reserved bootstrap IDs 0..=1) for any unused slot.
-        (2..MAX_NOTIFICATIONS_U32).find(|&id| !self.has_live_notif_cap(id))
+        let id = (2..MAX_NOTIFICATIONS_U32).find(|&id| !self.has_live_notif_cap(id))?;
+        // A recycled ID is a new object: it must not inherit the old one's pending bits.
+        self.notifications[id as usize] = 0;
+        Some(id)
     }
 
     /// Return `true` if any active `CSpace` holds a live `CapObject::Frame { phys }` capability.
@@ -1887,6 +1936,77 @@ impl KernelIpcState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_and_cnode_caps_die_with_their_domain_and_do_not_follow_slot_reuse() {
+        let mut ipc = KernelIpcState::new();
+        let _ = ipc.init_worker_pd_bootstrap_caps(2).unwrap();
+        let thread = ipc.register_child_thread_cap_in_root(41, 2).unwrap();
+        let _ = ipc.register_child_caps_in_root(2).unwrap();
+        let cnode_obj = CapObject::CNode { id: 2 };
+        assert!(ipc.root_cspace.has_live_object(cnode_obj));
+        assert_eq!(ipc.validate_thread_for(0, thread, Rights::WRITE), Ok(2));
+        // A third domain holds a copy of the supervisor's `Thread` capability.
+        let _ = ipc.init_worker_pd_bootstrap_caps(3).unwrap();
+        let copy_slot = ipc.cspace(3).unwrap().find_free_slot().unwrap();
+        let copy = ipc
+            .cspace_mut(3)
+            .unwrap()
+            .insert_root_at(
+                copy_slot,
+                Capability::new(CapObject::Thread { id: 2 }, Rights::ALL),
+            )
+            .unwrap();
+        assert_eq!(ipc.validate_thread_for(3, copy, Rights::WRITE), Ok(2));
+        let root_caps_before = ipc.root_cspace.occupied_count();
+
+        // Domain 2 is torn down.
+        ipc.clear_domain_cspace(2, |_, _| {}).unwrap();
+        assert_eq!(
+            ipc.validate_thread_for(0, thread, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        assert_eq!(
+            ipc.validate_thread_for(3, copy, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        assert!(!ipc.root_cspace.has_live_object(cnode_obj));
+
+        // A different domain is spawned into slot 2 under another role's fixed slot. The old
+        // handles must not start designating it.
+        let _ = ipc.init_worker_pd_bootstrap_caps(2).unwrap();
+        let other_role = ipc.register_child_thread_cap_in_root(42, 2).unwrap();
+        let _ = ipc.register_child_caps_in_root(2).unwrap();
+        assert_eq!(ipc.validate_thread_for(0, other_role, Rights::WRITE), Ok(2));
+        assert_eq!(
+            ipc.validate_thread_for(0, thread, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        assert_eq!(
+            ipc.validate_thread_for(3, copy, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        // The supervisor's `CNode` capability slot was reused, not leaked: the only new
+        // root capability is the `Thread` at fixed slot 42.
+        assert!(ipc.root_cspace.has_live_object(cnode_obj));
+        assert_eq!(ipc.root_cspace.occupied_count(), root_caps_before + 1);
+    }
+
+    #[test]
+    fn recycled_endpoint_and_notification_ids_start_empty() {
+        let mut ipc = KernelIpcState::new();
+        ipc.next_endpoint_id = u16::try_from(MAX_ENDPOINTS).unwrap();
+        ipc.next_notif_id = u16::try_from(MAX_NOTIFICATIONS).unwrap();
+        // Stale state left behind by objects whose last capability is gone.
+        ipc.endpoint_state[7] = EndpointState::from_sender(Some(3));
+        ipc.notifications[2] = 0xFFFF;
+
+        assert_eq!(ipc.alloc_endpoint_id(), Some(7));
+        assert!(ipc.endpoint_state[7].is_empty());
+        assert_eq!(ipc.ipc_recv_resolved(7), Err(SysError::WouldBlock));
+        assert_eq!(ipc.alloc_notif_id(), Some(2));
+        assert_eq!(ipc.notifications[2], 0);
+    }
 
     #[test]
     fn notification_coalesces_bits_and_clears_on_poll() {

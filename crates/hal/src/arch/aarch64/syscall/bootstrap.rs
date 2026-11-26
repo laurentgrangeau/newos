@@ -398,7 +398,14 @@ pub fn register_domain(
     let board_irqs = *BOARD_IRQS.lock();
     {
         let mut ipc = IPC_STATE.lock();
-        provision_role_caps(&mut ipc, role, pd_id, ttbr0, board_irqs)?;
+        if let Err(e) = provision_role_caps(&mut ipc, role, pd_id, ttbr0, board_irqs) {
+            // Do not leave a half-provisioned `CSpace` behind in an inactive slot: the next
+            // spawn into it would collide with the leftovers.
+            if pd_id != 0 {
+                let _ = ipc.clear_domain_cspace(pd_id, |_, _| {});
+            }
+            return Err(e);
+        }
     }
     let mut frame = TrapFrame::ZERO;
     frame.x[18] = user_shadow_sp; // AArch64 Shadow Call Stack (`x18`)
@@ -410,7 +417,6 @@ pub fn register_domain(
         ttbr0,
         wait: WaitState::Runnable,
         exec: ExecutionState::Detached,
-        reply_target: None,
         fault_handler: None,
         shadow_sp: user_shadow_sp,
         tpidr_el0: 0,

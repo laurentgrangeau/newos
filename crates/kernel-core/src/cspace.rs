@@ -271,21 +271,41 @@ impl<const SLOTS: usize> CNode<SLOTS> {
         false
     }
 
-    /// Clear every occupied capability slot in this `CNode` (bumping generations so old handles stay invalid),
-    /// invoking `on_removed(cap)` for each cleared capability (`M4`).
+    /// Return this `CNode` to its initial state, invoking `on_removed(cap)` for each capability
+    /// it held (`M4`).
+    ///
+    /// Every slot is reset, including empty ones whose generation was advanced by an earlier
+    /// delete or move: the owning protection domain is gone, and a freshly respawned image
+    /// expects all of its `CapId::BOOTSTRAP_*` handles at generation 1.
     pub fn clear_all(&mut self, mut on_removed: impl FnMut(Capability)) {
         for slot in &mut self.slots {
             if let Some(cap) = slot.cap.take() {
-                slot.clear_metadata();
-                // Reset generation to 1 because the entire owning protection domain and VSpace are torn down;
-                // a freshly respawned protection domain expects its `CapId::BOOTSTRAP_*` handles at gen 1.
-                slot.generation = NonZeroU32::MIN;
                 on_removed(cap);
             }
+            *slot = CapSlot::EMPTY;
         }
         self.occupied_mask = 0;
         self.derived_mask = 0;
         self.has_children_mask = 0;
+    }
+
+    /// Rewrite the object of up to `limit` capabilities whose object equals `from` so that they
+    /// designate `to` instead, keeping their slots, rights, badges and handles. Returns how
+    /// many were rewritten.
+    pub fn retarget_objects(&mut self, from: CapObject, to: CapObject, limit: usize) -> usize {
+        let mut rewritten = 0;
+        for slot in self.slots.iter_mut().skip(1) {
+            if rewritten >= limit {
+                break;
+            }
+            if let Some(cap) = slot.cap.as_mut()
+                && cap.object == from
+            {
+                cap.object = to;
+                rewritten += 1;
+            }
+        }
+        rewritten
     }
 
     /// Find the first free slot index (`1..SLOTS`).
@@ -1138,6 +1158,51 @@ impl<const SLOTS: usize> CNode<SLOTS> {
 mod tests {
     use super::*;
     use crate::memory::PAGE_SIZE;
+
+    #[test]
+    fn clear_all_resets_generations_of_slots_emptied_before_the_clear() {
+        let mut cnode = CNode::<16>::new();
+        let console = Capability::new(CapObject::Console, Rights::ALL);
+        let first = cnode.insert_root_at(5, console).expect("insert");
+        let kept = cnode.insert_root_at(6, console).expect("insert");
+        // The domain deletes one of its bootstrap capabilities, then dies.
+        cnode.delete(first).expect("delete");
+        let mut removed = 0;
+        cnode.clear_all(|_| removed += 1);
+        assert_eq!(removed, 1);
+        assert_eq!(cnode.occupied_count(), 0);
+        // The respawned image must get the same handles a first boot would.
+        assert_eq!(cnode.insert_root_at(5, console), Ok(first));
+        assert_eq!(cnode.insert_root_at(6, console), Ok(kept));
+    }
+
+    #[test]
+    fn retarget_objects_rewrites_matching_caps_in_place_up_to_limit() {
+        let mut cnode = CNode::<16>::new();
+        let old = CapObject::Thread { id: 2 };
+        let new = CapObject::Thread { id: 9 };
+        let a = cnode
+            .insert_root(Capability::new(old, Rights::ALL))
+            .expect("insert");
+        let b = cnode
+            .insert_root(Capability::new(old, Rights::READ))
+            .expect("insert");
+        let other = cnode
+            .insert_root(Capability::new(CapObject::Console, Rights::ALL))
+            .expect("insert");
+        assert_eq!(cnode.retarget_objects(old, new, 1), 1);
+        assert_eq!(cnode.lookup(a, Rights::NONE).expect("a").object, new);
+        assert_eq!(cnode.lookup(b, Rights::NONE).expect("b").object, old);
+        assert_eq!(cnode.retarget_objects(old, new, usize::MAX), 1);
+        let b_cap = cnode.lookup(b, Rights::NONE).expect("b");
+        assert_eq!(b_cap.object, new);
+        assert_eq!(b_cap.rights, Rights::READ);
+        assert_eq!(
+            cnode.lookup(other, Rights::NONE).expect("other").object,
+            CapObject::Console
+        );
+        assert_eq!(cnode.retarget_objects(old, new, usize::MAX), 0);
+    }
 
     #[test]
     fn lookup_rejects_null_and_stale_generation() {
