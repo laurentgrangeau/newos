@@ -6,7 +6,7 @@ use core::fmt::Write;
 #[cfg(feature = "net")]
 use newos_abi::net_ipc;
 use newos_abi::ring::SpscRing;
-use newos_abi::{CapId, ShutdownStatus, SysError};
+use newos_abi::{CapId, ShutdownStatus, SysError, worker_ipc};
 #[cfg(all(feature = "net", feature = "ipv4"))]
 use newos_net::{GemDma, MmioDmaTransport, VirtioNetDma};
 #[cfg(feature = "net")]
@@ -1250,6 +1250,165 @@ fn verify_respawned_net_pd(out: &mut BufferedConsole<1024>) {
     newos_user_rt::exit(ShutdownStatus::Failed);
 }
 
+fn selftest_fail(out: &mut BufferedConsole<1024>, what: &str) -> ! {
+    let _ = writeln!(out, "[supervisor-pd] FAIL: {what}");
+    out.flush();
+    newos_user_rt::exit(ShutdownStatus::Failed)
+}
+
+/// Wait until `word` arrives on `BOOTSTRAP_LOG_EP` from the worker, forwarding any log chunks
+/// from other domains that arrive in the meantime. Returns `false` on timeout.
+fn wait_worker_log_ep_word(
+    word: u64,
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) -> bool {
+    let mut line_buf = [0u8; 256];
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_recv(CapId::BOOTSTRAP_LOG_EP) {
+            Ok((badge, payload)) => {
+                let from_worker = newos_abi::role_badge::decode_log_role(badge)
+                    == newos_abi::role_badge::ROLE_WORKER;
+                if from_worker && payload == word {
+                    return true;
+                }
+                if let Some((line_badge, n)) = log_rx.push_chunk(badge, payload, &mut line_buf)
+                    && let Ok(line) = core::str::from_utf8(&line_buf[..n])
+                {
+                    let role = newos_abi::role_badge::decode_log_role(line_badge);
+                    let pd_id = newos_abi::role_badge::decode_log_pd_id(line_badge);
+                    let role_name = newos_abi::role_badge::role_name(role);
+                    let _ = writeln!(out, "[{role_name} pd={pd_id}] {line}");
+                    out.flush();
+                }
+            }
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Ask the worker to make an `IpcCall` on `BOOTSTRAP_LOG_EP`. The command is a plain send, so
+/// the supervisor is not itself blocked waiting on the worker while the worker calls it.
+fn trigger_worker_call(out: &mut BufferedConsole<1024>) {
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_send(CapId::BOOTSTRAP_EP, worker_ipc::CMD_CALL_SUPERVISOR) {
+            Ok(()) => return,
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => break,
+        }
+    }
+    selftest_fail(out, "Phase 2d could not deliver the call command to worker");
+}
+
+/// Answer the worker's pending call with `value` and wait for the worker to confirm that its
+/// call returned.
+fn reply_to_worker_call(
+    value: u64,
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    match newos_user_rt::ipc_reply_recv(CapId::BOOTSTRAP_LOG_EP, value, true) {
+        Ok((_, worker_ipc::CALL_DONE_WORD)) => return,
+        Ok(_) | Err(SysError::WouldBlock) => {}
+        Err(_) => selftest_fail(out, "Phase 2d reply to worker call was rejected"),
+    }
+    if !wait_worker_log_ep_word(worker_ipc::CALL_DONE_WORD, log_rx, out) {
+        selftest_fail(out, "Phase 2d worker call did not return after the reply");
+    }
+}
+
+/// Ask the worker what its last call returned.
+fn query_worker_call_result(out: &mut BufferedConsole<1024>) -> u64 {
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, worker_ipc::CMD_QUERY_CALL_RESULT) {
+            Ok((_, value)) => return value,
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => break,
+        }
+    }
+    selftest_fail(out, "Phase 2d could not query the worker's call result");
+}
+
+fn run_phase2d_reply_right_selftest(
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    // Phase 2d Reply-Right Negative Self-Test:
+    //
+    // 1. A call picked up with plain `IpcRecv` can still be answered.
+    // 2. A reply withheld from a caller that is then destroyed must not be delivered to the
+    //    new domain spawned into the same slot, even though that domain is itself blocked
+    //    waiting for a reply on the same endpoint.
+    const FIRST_REPLY: u64 = 0x600D_0000_0000_000A;
+    const STALE_REPLY: u64 = 0x57A1_E000_0000_0000;
+    const FRESH_REPLY: u64 = 0x600D_0000_0000_000B;
+
+    // Part 1.
+    trigger_worker_call(out);
+    if !wait_worker_log_ep_word(worker_ipc::CALL_WORD, log_rx, out) {
+        selftest_fail(out, "Phase 2d worker call never arrived (part 1)");
+    }
+    reply_to_worker_call(FIRST_REPLY, log_rx, out);
+    if query_worker_call_result(out) != FIRST_REPLY {
+        selftest_fail(
+            out,
+            "Phase 2d call received with IpcRecv did not get its reply",
+        );
+    }
+
+    // Part 2: take the old worker's call and withhold the reply...
+    trigger_worker_call(out);
+    if !wait_worker_log_ep_word(worker_ipc::CALL_WORD, log_rx, out) {
+        selftest_fail(out, "Phase 2d worker call never arrived (part 2)");
+    }
+    // ...destroy it while it is blocked on that call, and respawn a new worker.
+    if destroy_domain_retry(CapId::BOOTSTRAP_WORKER_THREAD).is_err() {
+        selftest_fail(out, "Phase 2d DomainDestroy(Worker)");
+    }
+    if newos_user_rt::domain_respawn(newos_abi::DomainRoleId::Worker).is_err() {
+        selftest_fail(out, "Phase 2d DomainRespawn(Worker)");
+    }
+    drain_worker_boot_log(log_rx, out);
+    // The new worker makes its own call and blocks waiting for the reply.
+    trigger_worker_call(out);
+    let _ = newos_user_rt::sleep_ms(50);
+    // Now try to deliver the reply that was withheld from the old worker. The kernel must
+    // drop it. The receive half may hand over the new worker's call straight away.
+    let new_call_received = matches!(
+        newos_user_rt::ipc_reply_recv(CapId::BOOTSTRAP_LOG_EP, STALE_REPLY, true),
+        Ok((_, worker_ipc::CALL_WORD))
+    );
+    if !new_call_received && !wait_worker_log_ep_word(worker_ipc::CALL_WORD, log_rx, out) {
+        selftest_fail(
+            out,
+            "Phase 2d new worker's call never arrived: it was woken by a stale reply",
+        );
+    }
+    reply_to_worker_call(FRESH_REPLY, log_rx, out);
+    let got = query_worker_call_result(out);
+    if got != FRESH_REPLY {
+        let _ = writeln!(
+            out,
+            "[supervisor-pd] FAIL: Phase 2d respawned worker received {got:#x}, expected {FRESH_REPLY:#x} (stale reply is {STALE_REPLY:#x})"
+        );
+        out.flush();
+        newos_user_rt::exit(ShutdownStatus::Failed);
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2d reply rights (IpcRecv reply, stale reply after respawn dropped): OK"
+    );
+    out.flush();
+}
+
 fn run_phase2b_server_chaos_selftest(out: &mut BufferedConsole<1024>) {
     // Phase 2b All-Server Chaos Respawn & Zero-Leak Verification:
     // Destroy and respawn every isolated permanent server (Shell, Net, Key, Ssh) via its
@@ -1452,6 +1611,7 @@ pub fn main() -> ! {
     run_net_selftest(&mut out);
     run_phase1_el1_selftest(&mut out);
     run_phase2_worker_chaos_selftest(&mut log_rx, &mut out);
+    run_phase2d_reply_right_selftest(&mut log_rx, &mut out);
     run_phase2b_server_chaos_selftest(&mut out);
     run_phase3a_aarch64_bench(&mut out);
 

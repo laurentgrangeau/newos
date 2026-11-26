@@ -1010,6 +1010,29 @@ impl TryFrom<u64> for ShutdownStatus {
     }
 }
 
+/// Command words understood by `newos-worker-pd`, the IPC echo and fault-injection domain used
+/// by the on-target self-tests, and the words it sends back on `CapId::BOOTSTRAP_LOG_EP`.
+///
+/// The words sent on the log endpoint have a length byte above
+/// [`log_ipc::MAX_CHUNK_BYTES`], so they can never be mistaken for a log chunk.
+pub mod worker_ipc {
+    /// Sent to the worker's endpoint: make one `IpcCall` on `BOOTSTRAP_LOG_EP` carrying
+    /// [`CALL_WORD`], remember the reply, then send [`CALL_DONE_WORD`] on the same endpoint.
+    pub const CMD_CALL_SUPERVISOR: u64 = 0xCA11_5E1F_0000_0001;
+    /// Called on the worker's endpoint: reply with the value the last
+    /// [`CMD_CALL_SUPERVISOR`] call returned (or [`CALL_FAILED_BASE`] plus the error code).
+    pub const CMD_QUERY_CALL_RESULT: u64 = 0xCA11_5E1F_0000_0002;
+    /// Payload of the worker's call on `BOOTSTRAP_LOG_EP`.
+    pub const CALL_WORD: u64 = 0xFF00_CA11_0000_0001;
+    /// Sent by the worker on `BOOTSTRAP_LOG_EP` once its call has returned.
+    pub const CALL_DONE_WORD: u64 = 0xFF00_CA11_0000_0002;
+    /// Base of the value reported when the worker's call failed.
+    pub const CALL_FAILED_BASE: u64 = 0xFA11_0000_0000_0000;
+
+    const _: () = assert!((CALL_WORD >> 56) as usize > super::log_ipc::MAX_CHUNK_BYTES);
+    const _: () = assert!((CALL_DONE_WORD >> 56) as usize > super::log_ipc::MAX_CHUNK_BYTES);
+}
+
 /// Register-only IPC log chunk framing for `CapId::BOOTSTRAP_LOG_EP`.
 ///
 /// Packs up to 7 UTF-8 bytes into a single 64-bit `Endpoint` payload register:
