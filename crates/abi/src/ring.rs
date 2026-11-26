@@ -334,9 +334,162 @@ impl<const N: usize> SpscRing<N> {
     }
 }
 
+/// Bytes taken from one side of a byte pipe that the other side has not accepted yet.
+///
+/// A pump that moves bytes between a socket and a ring must not drop what it has already
+/// taken from the source when the sink is full. It stages the bytes here and offers them
+/// again on its next pass, taking more from the source only once these are gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBytes<const N: usize> {
+    buf: [u8; N],
+    start: usize,
+    end: usize,
+}
+
+impl<const N: usize> Default for StagedBytes<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> StagedBytes<N> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// Whether nothing is staged.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+
+    /// The staged bytes the sink has not accepted yet.
+    #[must_use]
+    pub fn pending(&self) -> &[u8] {
+        self.buf.get(self.start..self.end).unwrap_or(&[])
+    }
+
+    /// Take more bytes from the source, but only if nothing is staged. `fill` writes into the
+    /// buffer and returns how many bytes it wrote. Returns the number of bytes now pending.
+    pub fn refill(&mut self, fill: impl FnOnce(&mut [u8; N]) -> usize) -> usize {
+        if self.is_empty() {
+            self.start = 0;
+            self.end = fill(&mut self.buf).min(N);
+        }
+        self.end - self.start.min(self.end)
+    }
+
+    /// Record that the sink accepted the first `n` pending bytes.
+    pub fn consume(&mut self, n: usize) {
+        self.start = self.start.saturating_add(n).min(self.end);
+    }
+
+    /// Discard everything staged (the pipe was reset).
+    pub fn clear(&mut self) {
+        self.start = 0;
+        self.end = 0;
+    }
+
+    /// Offer the pending bytes to `ring` as one frame. Returns `true` if nothing is left
+    /// staged afterwards, `false` if the ring had no room and the bytes stay staged.
+    pub fn flush_to_ring<const R: usize>(&mut self, ring: &SpscRing<R>) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        match ring.try_push_bytes(self.pending()) {
+            Ok(n) => {
+                self.consume(n);
+                self.is_empty()
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_bytes_survive_a_full_ring_and_arrive_in_order() {
+        // A ring that holds exactly one 16-byte frame (1 header word + 2 payload words).
+        let ring = SpscRing::<4>::new();
+        let mut source: &[u8] = b"0123456789abcdefABCDEFGHIJKLMNOPtail";
+        let mut staged = StagedBytes::<16>::new();
+        let mut received = [0u8; 64];
+        let mut received_len = 0;
+        let mut out = [0u8; 16];
+
+        let mut stalled_passes = 0;
+        for pass in 0..32 {
+            // Producer side: stage from the source only when nothing is pending.
+            staged.refill(|buf| {
+                let n = source.len().min(buf.len());
+                buf[..n].copy_from_slice(&source[..n]);
+                source = &source[n..];
+                n
+            });
+            if !staged.flush_to_ring(&ring) {
+                stalled_passes += 1;
+                assert!(
+                    !staged.is_empty(),
+                    "bytes must stay staged when the ring is full"
+                );
+            }
+            // The consumer only drains every third pass, so the ring is usually full.
+            if pass % 3 == 2
+                && let Some(n) = ring.try_pop_bytes(&mut out)
+            {
+                received[received_len..received_len + n].copy_from_slice(&out[..n]);
+                received_len += n;
+            }
+        }
+        assert!(
+            stalled_passes > 0,
+            "the test must exercise the ring-full path"
+        );
+        assert_eq!(
+            &received[..received_len],
+            b"0123456789abcdefABCDEFGHIJKLMNOPtail"
+        );
+        assert!(staged.is_empty());
+    }
+
+    #[test]
+    fn staged_bytes_keep_the_unsent_tail_of_a_short_write() {
+        let mut staged = StagedBytes::<8>::new();
+        assert!(staged.is_empty());
+        assert_eq!(staged.pending(), b"");
+        assert_eq!(
+            staged.refill(|buf| {
+                buf.copy_from_slice(b"abcdefgh");
+                8
+            }),
+            8
+        );
+        // The sink takes only three bytes.
+        staged.consume(3);
+        assert_eq!(staged.pending(), b"defgh");
+        // Refilling while bytes are pending must not overwrite them.
+        assert_eq!(
+            staged.refill(|_| panic!("must not refill while pending")),
+            5
+        );
+        // Consuming more than is pending clamps instead of running past the end.
+        staged.consume(100);
+        assert!(staged.is_empty());
+        // A source that claims to have written more than the buffer holds is clamped.
+        assert_eq!(staged.refill(|_| 1_000), 8);
+        staged.clear();
+        assert!(staged.is_empty());
+        assert_eq!(staged.refill(|_| 0), 0);
+        assert!(staged.is_empty());
+    }
 
     #[test]
     fn spsc_ring_bytes_roundtrip_wraparound_and_corrupted_header() {

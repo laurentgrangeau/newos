@@ -188,31 +188,62 @@ enum RxOutcome {
     Eof,
 }
 
+/// Throw away bytes that belong to a connection or shell session that has ended, so they are
+/// never delivered to the next one: inbound TCP bytes still in the shared ring, and shell
+/// output still queued on `BOOTSTRAP_SSH_OUT_EP`.
+fn discard_stale_session_bytes(net_ssh_ring: Option<&newos_user_rt::SharedRingPair>) {
+    let mut scratch = [0u8; 256];
+    if let Some(ring) = net_ssh_ring {
+        for _ in 0..16 {
+            if ring.a_to_b.try_pop_bytes(&mut scratch).is_none() {
+                break;
+            }
+        }
+    }
+    for _ in 0..64 {
+        if newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_OUT_EP).is_err() {
+            break;
+        }
+    }
+}
+
 fn reset_session(
     vault: &mut IpcKeyVault,
     server: &mut SshServer,
     session: &mut Option<ActiveSession>,
+    net_ssh_ring: Option<&newos_user_rt::SharedRingPair>,
 ) {
     vault.close_session();
     server.reset();
     *session = None;
+    discard_stale_session_bytes(net_ssh_ring);
 }
 
 fn flush_ssh_tx(server: &mut SshServer, net_ssh_ring: Option<&newos_user_rt::SharedRingPair>) {
-    let mut pushed_ring_tx = false;
-    while !server.pending_tx().is_empty() {
-        if let Some(ring) = net_ssh_ring {
+    if let Some(ring) = net_ssh_ring {
+        // With a shared ring, every outbound byte goes through it. When the ring is full the
+        // rest waits for the next pass. Falling back to the IPC path here would let later
+        // bytes overtake earlier ones still queued in the ring.
+        let mut pushed_ring_tx = false;
+        while !server.pending_tx().is_empty() {
             let chunk_len = server.pending_tx().len().min(256);
-            if let Ok(pushed) = ring
+            match ring
                 .b_to_a
                 .try_push_bytes(&server.pending_tx()[..chunk_len])
-                && pushed > 0
             {
-                server.consume_tx(pushed);
-                pushed_ring_tx = true;
-                continue;
+                Ok(pushed) if pushed > 0 => {
+                    server.consume_tx(pushed);
+                    pushed_ring_tx = true;
+                }
+                _ => break,
             }
         }
+        if pushed_ring_tx || !server.pending_tx().is_empty() {
+            let _ = newos_user_rt::notify_signal(CapId::BOOTSTRAP_NET_NOTIF, NET_TX_DOORBELL_BIT);
+        }
+        return;
+    }
+    while !server.pending_tx().is_empty() {
         let chunk_len = server.pending_tx().len().min(net_ipc::MAX_CHUNK_BYTES);
         let req = net_ipc::encode_send_chunk(&server.pending_tx()[..chunk_len]);
         match ipc_call_retry(CapId::BOOTSTRAP_NET_EP, req) {
@@ -222,9 +253,6 @@ fn flush_ssh_tx(server: &mut SshServer, net_ssh_ring: Option<&newos_user_rt::Sha
             }
             _ => break,
         }
-    }
-    if pushed_ring_tx {
-        let _ = newos_user_rt::notify_signal(CapId::BOOTSTRAP_NET_NOTIF, NET_TX_DOORBELL_BIT);
     }
 }
 
@@ -345,7 +373,7 @@ fn main() -> ! {
             ipc_call_retry(CapId::BOOTSTRAP_NET_EP, net_ipc::encode_poll_status())
         else {
             if wait_for_peer_reset() {
-                reset_session(&mut vault, &mut server, &mut session);
+                reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
             }
             continue;
         };
@@ -354,11 +382,10 @@ fn main() -> ! {
 
         if !connected {
             if session.is_some() {
-                reset_session(&mut vault, &mut server, &mut session);
+                reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
             }
             if wait_for_peer_reset() {
-                server.reset();
-                session = None;
+                reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
             }
             continue;
         }
@@ -372,7 +399,7 @@ fn main() -> ! {
             let _ = writeln!(out, "[ssh-pd] closing session: timeout");
             out.flush();
             let _ = ipc_call_retry(CapId::BOOTSTRAP_NET_EP, net_ipc::encode_abort());
-            reset_session(&mut vault, &mut server, &mut session);
+            reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
             continue;
         }
 
@@ -384,7 +411,7 @@ fn main() -> ! {
         match poll_ssh_rx(net_ssh_ring, flags, &mut rx_batch) {
             RxOutcome::Eof => {
                 // On EOF, discard any leftover bytes from the dead connection (`N10`).
-                reset_session(&mut vault, &mut server, &mut session);
+                reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
                 continue;
             }
             RxOutcome::Data(rx_len) => {
@@ -404,7 +431,7 @@ fn main() -> ! {
                             _ => net_ipc::encode_close(),
                         };
                         let _ = ipc_call_retry(CapId::BOOTSTRAP_NET_EP, op);
-                        reset_session(&mut vault, &mut server, &mut session);
+                        reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
                         continue;
                     }
                 }
@@ -416,7 +443,7 @@ fn main() -> ! {
         drain_shell_output(&mut server);
 
         if wait_for_peer_reset() {
-            reset_session(&mut vault, &mut server, &mut session);
+            reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);
         }
     }
 }

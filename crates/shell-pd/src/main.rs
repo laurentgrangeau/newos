@@ -77,16 +77,48 @@ impl StandaloneShellHost {
             }
             if payload == auth_gate_ipc::SESSION_OPEN {
                 if matches!(self.ssh_auth, SshAuthState::Closed) {
+                    // Nothing sent before this session was authorised may run in it.
+                    self.discard_ssh_input();
                     self.ssh_auth = SshAuthState::Authorized {
                         active_source: InputSource::Console,
                     };
                 }
             } else if payload == auth_gate_ipc::SESSION_CLOSE {
                 self.ssh_auth = SshAuthState::Closed;
-                self.ssh_in_pos = 0;
-                self.ssh_in_len = 0;
+                self.discard_ssh_input();
             }
         }
+        if matches!(self.ssh_auth, SshAuthState::Closed) {
+            // While the gate is closed, shell input is drained and dropped so it cannot sit
+            // in the endpoint waiting for the next authenticated session.
+            self.discard_ssh_input();
+        }
+    }
+
+    /// Drop buffered SSH shell input and anything still queued on `BOOTSTRAP_SSH_SHELL_EP`.
+    fn discard_ssh_input(&mut self) {
+        self.ssh_in_pos = 0;
+        self.ssh_in_len = 0;
+        for _ in 0..8 {
+            if newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_SHELL_EP).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Send one shell-output chunk to `ssh-pd`, waiting briefly while the one-message
+    /// endpoint is busy. Returns `false` if `ssh-pd` did not take it in time.
+    fn send_ssh_output_chunk(word: u64) -> bool {
+        for _ in 0..256 {
+            match newos_user_rt::ipc_send(CapId::BOOTSTRAP_SSH_OUT_EP, word) {
+                Ok(()) => return true,
+                Err(SysError::WouldBlock) => {
+                    let _ = newos_user_rt::sleep_ms(1);
+                }
+                Err(_) => return false,
+            }
+        }
+        false
     }
 }
 
@@ -99,7 +131,12 @@ impl ShellHost for StandaloneShellHost {
             while off < bytes.len() {
                 let end = (off + log_ipc::MAX_CHUNK_BYTES).min(bytes.len());
                 let word = log_ipc::encode_chunk(&bytes[off..end]);
-                let _ = newos_user_rt::ipc_send(CapId::BOOTSTRAP_SSH_OUT_EP, word);
+                // The endpoint holds one chunk at a time: wait for `ssh-pd` to take each one
+                // rather than dropping everything after the first. If `ssh-pd` has stopped
+                // reading, give up on the rest of this write instead of stalling the shell.
+                if !Self::send_ssh_output_chunk(word) {
+                    break;
+                }
                 off = end;
             }
         } else {
@@ -122,7 +159,9 @@ impl ShellHost for StandaloneShellHost {
             return Ok(b);
         }
         if let SshAuthState::Authorized { active_source } = &mut self.ssh_auth
-            && let Ok((_badge, word)) = newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_SHELL_EP)
+            && let Ok((badge, word)) = newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_SHELL_EP)
+            // Shell input is accepted only from `ssh-pd`, identified by its kernel-stamped badge.
+            && badge == newos_abi::key_ipc::BADGE_SSH
         {
             let (chunk, len) = log_ipc::decode_chunk(word);
             if len > 0 {

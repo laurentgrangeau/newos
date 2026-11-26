@@ -16,6 +16,8 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use newos_abi::CapId;
 #[cfg(feature = "tcp")]
+use newos_abi::ring::StagedBytes;
+#[cfg(feature = "tcp")]
 use newos_abi::{SysError, net_ipc};
 #[cfg(all(feature = "tcp", feature = "ipv4", feature = "dns"))]
 use newos_net::DnsStatus;
@@ -133,14 +135,37 @@ struct NetIpcRequest<'a> {
 fn pump_ring_tx<D: NetDevice>(
     stack: &mut NetStack<'_, D>,
     net_ssh_ring: Option<&newos_user_rt::SharedRingPair>,
-    ring_buf: &mut [u8; 256],
+    staged: &mut StagedBytes<256>,
 ) {
+    /// Upper bound on frames moved per pass, so a peer that keeps pushing cannot keep this
+    /// domain from polling the network stack and serving control requests.
+    const MAX_FRAMES_PER_PASS: usize = 16;
     // Drain outbound TCP payloads submitted by `ssh-pd` over the shared `SpscRing` (`b_to_a`).
-    if let Some(ring) = net_ssh_ring {
-        while let Some(n) = ring.b_to_a.try_pop_bytes(ring_buf) {
-            if n > 0 {
-                let _ = stack.send(&ring_buf[..n]);
+    let Some(ring) = net_ssh_ring else {
+        return;
+    };
+    if !stack.is_connected() {
+        // No connection to send on: whatever is staged or queued belongs to a connection
+        // that has ended and must not leak into the next one.
+        staged.clear();
+        let mut scratch = [0u8; 256];
+        for _ in 0..MAX_FRAMES_PER_PASS {
+            if ring.b_to_a.try_pop_bytes(&mut scratch).is_none() {
+                break;
             }
+        }
+        return;
+    }
+    for _ in 0..MAX_FRAMES_PER_PASS {
+        if staged.refill(|buf| ring.b_to_a.try_pop_bytes(buf).unwrap_or(0)) == 0 {
+            break;
+        }
+        // The socket may accept only part of the frame. Keep the rest staged and offer it
+        // again next pass instead of dropping it.
+        let sent = stack.send(staged.pending());
+        staged.consume(sent);
+        if !staged.is_empty() {
+            break;
         }
     }
 }
@@ -149,28 +174,27 @@ fn pump_ring_tx<D: NetDevice>(
 fn pump_ring_rx<D: NetDevice>(
     stack: &mut NetStack<'_, D>,
     net_ssh_ring: Option<&newos_user_rt::SharedRingPair>,
-    ring_buf: &mut [u8; 256],
+    staged: &mut StagedBytes<256>,
 ) {
     // Forward inbound TCP payloads into the shared `SpscRing` (`a_to_b`) and ring `ssh-pd`'s doorbell.
-    if let Some(ring) = net_ssh_ring
-        && stack.can_recv()
-    {
+    if let Some(ring) = net_ssh_ring {
+        if !stack.is_connected() && !stack.can_recv() {
+            staged.clear();
+        }
         let mut pushed_any = false;
         for _ in 0..4 {
-            if !stack.can_recv() {
+            // Bytes already taken from the socket stay staged until the ring accepts them;
+            // only then is more read from the socket.
+            if staged.refill(|buf| stack.recv(buf)) == 0 {
                 break;
             }
-            let n = stack.recv(ring_buf);
-            if n == 0 {
-                break;
-            }
-            if ring.a_to_b.try_push_bytes(&ring_buf[..n]) == Ok(n) {
+            if staged.flush_to_ring(&ring.a_to_b) {
                 pushed_any = true;
             } else {
                 break;
             }
         }
-        if pushed_any {
+        if pushed_any || !staged.is_empty() {
             let _ = newos_user_rt::notify_signal(CapId::BOOTSTRAP_SSH_NOTIF, SSH_RX_READY_BIT);
         }
     }
@@ -235,10 +259,11 @@ fn serve_net_loop<D: NetDevice + newos_net::IrqAckDevice>(
     )
     .is_ok();
 
-    let mut ring_buf = [0u8; 256];
+    let mut staged_tx = StagedBytes::<256>::new();
+    let mut staged_rx = StagedBytes::<256>::new();
 
     loop {
-        pump_ring_tx(&mut stack, net_ssh_ring, &mut ring_buf);
+        pump_ring_tx(&mut stack, net_ssh_ring, &mut staged_tx);
 
         let now_ms = clock.now_millis();
         match stack.poll(now_ms) {
@@ -263,7 +288,7 @@ fn serve_net_loop<D: NetDevice + newos_net::IrqAckDevice>(
             TcpEvent::None => {}
         }
 
-        pump_ring_rx(&mut stack, net_ssh_ring, &mut ring_buf);
+        pump_ring_rx(&mut stack, net_ssh_ring, &mut staged_rx);
 
         let cur_ip = stack.config().ip;
         if cur_ip != last_ip {
