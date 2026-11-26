@@ -225,5 +225,6 @@ fn main() -> ! {
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     let _ = newos_user_rt::ipc_log_write(CapId::BOOTSTRAP_LOG_EP, "[key-pd] PANIC in EL0\n");
-    newos_user_rt::thread_exit()
+    // Fault rather than exit: only a fault is reported to the supervisor for respawn.
+    newos_user_rt::trigger_user_fault()
 }

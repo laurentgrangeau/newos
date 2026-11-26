@@ -78,6 +78,10 @@ fn main() -> ! {
                         None
                     }
                     worker_ipc::CMD_QUERY_CALL_RESULT => Some(last_call_result),
+                    worker_ipc::CMD_PANIC => {
+                        // Self-test command: this domain exists to inject faults on request.
+                        panic!("worker-pd: panic requested by self-test")
+                    }
                     _ => Some(payload.wrapping_add(1)),
                 };
             }
@@ -104,5 +108,6 @@ fn main() -> ! {
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     let _ = newos_user_rt::ipc_log_write(CapId::BOOTSTRAP_LOG_EP, "[worker] PANIC in EL0\n");
-    newos_user_rt::thread_exit()
+    // Fault rather than exit: only a fault is reported to the supervisor.
+    newos_user_rt::trigger_user_fault()
 }

@@ -540,7 +540,7 @@ extern "C" fn supervisor_recover() -> ! {
                 );
                 out.flush();
                 let _ = newos_user_rt::set_fault_handler(supervisor_recover);
-                run_root_supervisor(&mut out)
+                run_root_supervisor(&mut out, bits)
             } else if bits == newos_abi::supervisor_notif::SUPERVISOR_SELF_FAULT_BIT {
                 let _ = writeln!(
                     out,
@@ -610,23 +610,39 @@ impl newos_wdt::WdtTransport for CapWdtTransport {
     }
 }
 
-const MAX_ROLES: usize = 6;
-const MAX_RESTARTS_IN_WINDOW: u32 = 5;
+use newos_abi::supervision::{MAX_RESTARTS_IN_WINDOW, RestartDecision, RestartPolicy};
 
 struct RestartTracker {
-    restart_counts: [u32; MAX_ROLES],
-    backoff_ms: [u64; MAX_ROLES],
-    window_start_cycles: [u64; MAX_ROLES],
-    window_ticks: u64,
+    policy: RestartPolicy,
 }
 
 impl RestartTracker {
-    const fn new(window_ticks: u64) -> Self {
+    const fn new(window_ticks: u64, cooldown_ticks: u64) -> Self {
         Self {
-            restart_counts: [0u32; MAX_ROLES],
-            backoff_ms: [10u64; MAX_ROLES],
-            window_start_cycles: [0u64; MAX_ROLES],
-            window_ticks,
+            policy: RestartPolicy::new(window_ticks, cooldown_ticks),
+        }
+    }
+
+    fn respawn(role: newos_abi::DomainRoleId, why: &str, out: &mut BufferedConsole<1024>) {
+        match newos_user_rt::domain_respawn(role) {
+            Ok(new_pd_id) => {
+                let _ = writeln!(
+                    out,
+                    "[supervisor-pd] respawned {role:?} as pd={new_pd_id} ({why})"
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(out, "[supervisor-pd] respawn failed for {role:?}: {e:?}");
+            }
+        }
+        out.flush();
+    }
+
+    /// Give every role whose circuit breaker has cooled down one probe restart.
+    fn retry_tripped(&mut self, out: &mut BufferedConsole<1024>) {
+        let now = newos_user_rt::read_cycles().unwrap_or(0);
+        while let Some(role) = self.policy.take_due_probe(now) {
+            Self::respawn(role, "circuit-breaker probe", out);
         }
     }
 
@@ -649,36 +665,31 @@ impl RestartTracker {
         if !is_permanent {
             return;
         }
-        let idx = (role as usize).min(MAX_ROLES - 1);
         let now = newos_user_rt::read_cycles().unwrap_or(0);
-        if now.saturating_sub(self.window_start_cycles[idx]) > self.window_ticks {
-            self.window_start_cycles[idx] = now;
-            self.restart_counts[idx] = 0;
-            self.backoff_ms[idx] = 10;
-        }
-        if self.restart_counts[idx] >= MAX_RESTARTS_IN_WINDOW {
-            let _ = writeln!(
-                out,
-                "[supervisor] circuit-breaker tripped for {role:?} (>= {MAX_RESTARTS_IN_WINDOW} crashes/10s)"
-            );
-            out.flush();
-            return;
-        }
-        let delay = self.backoff_ms[idx];
-        let _ = newos_user_rt::sleep_ms(delay);
-        self.backoff_ms[idx] = (delay.saturating_mul(2)).min(1_000);
-        self.restart_counts[idx] += 1;
-        match newos_user_rt::domain_respawn(role) {
-            Ok(new_pd_id) => {
+        match self.policy.on_fault(role, now) {
+            RestartDecision::Tripped => {
                 let _ = writeln!(
                     out,
-                    "[supervisor-pd] respawned {role:?} as pd={new_pd_id} (backoff={delay}ms)"
+                    "[supervisor] circuit-breaker open for {role:?} (>= {MAX_RESTARTS_IN_WINDOW} crashes/10s); will probe after cooldown"
                 );
                 out.flush();
             }
-            Err(e) => {
-                let _ = writeln!(out, "[supervisor-pd] respawn failed for {role:?}: {e:?}");
-                out.flush();
+            RestartDecision::Respawn { delay_ms } => {
+                let _ = newos_user_rt::sleep_ms(delay_ms);
+                Self::respawn(role, "after backoff", out);
+            }
+        }
+    }
+
+    /// Act on a set of bits read from `BOOTSTRAP_FAULT_NOTIF`: a shutdown request ends the
+    /// system, and each per-domain fault bit is handled in turn.
+    fn handle_notification_bits(&mut self, bits: u64, out: &mut BufferedConsole<1024>) {
+        if let Some(status) = newos_abi::supervisor_notif::decode_shutdown(bits) {
+            newos_user_rt::exit(status);
+        }
+        for pd_id in 1..8usize {
+            if (bits & (1u64 << pd_id)) != 0 {
+                self.handle_pd_fault(pd_id, out);
             }
         }
     }
@@ -690,7 +701,11 @@ impl RestartTracker {
 /// provisioned and `wdt` feature is enabled, pets it every 2,000 ms, and listens on
 /// `BOOTSTRAP_FAULT_NOTIF` via `NotifyWait` to inspect and respawn crashed permanent protection domains
 /// (`Shell`, `Net`, `Key`, `Ssh`) with exponential backoff and restart-intensity limits.
-fn run_root_supervisor(out: &mut BufferedConsole<1024>) -> ! {
+///
+/// `pending_bits` are notification bits the caller already consumed (the supervisor's own
+/// fault recovery polls the notification before re-entering) and are handled first, so a
+/// child fault or shutdown request that arrived at the same time is not lost.
+fn run_root_supervisor(out: &mut BufferedConsole<1024>, pending_bits: u64) -> ! {
     #[cfg(feature = "wdt")]
     let wdt = {
         let mut candidate = newos_wdt::Bcm2712Watchdog::new(CapWdtTransport);
@@ -707,7 +722,9 @@ fn run_root_supervisor(out: &mut BufferedConsole<1024>) -> ! {
     };
 
     let freq = newos_user_rt::timer_freq_hz().max(1);
-    let mut tracker = RestartTracker::new(freq.saturating_mul(10)); // 10 s intensity window
+    // 10 s intensity window; an open circuit breaker is probed after 30 s.
+    let mut tracker = RestartTracker::new(freq.saturating_mul(10), freq.saturating_mul(30));
+    tracker.handle_notification_bits(pending_bits, out);
 
     loop {
         match newos_user_rt::notify_wait(
@@ -720,17 +737,10 @@ fn run_root_supervisor(out: &mut BufferedConsole<1024>) -> ! {
                 if let Some(ref armed_wdt) = wdt {
                     let _ = armed_wdt.pet();
                 }
-                if bits == 0 {
-                    continue;
-                }
-                if let Some(status) = newos_abi::supervisor_notif::decode_shutdown(bits) {
-                    newos_user_rt::exit(status);
-                }
-                for pd_id in 1..8usize {
-                    if (bits & (1u64 << pd_id)) != 0 {
-                        tracker.handle_pd_fault(pd_id, out);
-                    }
-                }
+                // Runs on every wake-up, including the 2 s timeout, so a tripped role is
+                // retried even when no further fault ever arrives.
+                tracker.retry_tripped(out);
+                tracker.handle_notification_bits(bits, out);
             }
             Err(_) => {
                 let _ = newos_user_rt::sleep_ms(50);
@@ -1409,6 +1419,63 @@ fn run_phase2d_reply_right_selftest(
     out.flush();
 }
 
+fn run_phase2e_panic_respawn_selftest(
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    // Phase 2e Panic Reporting Self-Test: a Rust panic in a protection domain must reach the
+    // supervisor as a fault (with a fault record), not disappear as a silent exit, because
+    // the fault notification is the only thing that triggers a respawn.
+    let mut delivered = false;
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_send(CapId::BOOTSTRAP_EP, worker_ipc::CMD_PANIC) {
+            Ok(()) => {
+                delivered = true;
+                break;
+            }
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => break,
+        }
+    }
+    if !delivered {
+        selftest_fail(
+            out,
+            "Phase 2e could not deliver the panic command to worker",
+        );
+    }
+    let fault_bits = match newos_user_rt::notify_wait(
+        CapId::BOOTSTRAP_FAULT_NOTIF,
+        newos_abi::supervisor_notif::FAULT_PD_MASK,
+        2_000_000_000,
+    ) {
+        Ok((bits, false)) if bits != 0 => bits,
+        _ => selftest_fail(
+            out,
+            "Phase 2e no fault notification after a panic in worker (panic was not reported)",
+        ),
+    };
+    let worker_pd = fault_bits.trailing_zeros() as usize;
+    match newos_user_rt::domain_get_fault_info(worker_pd) {
+        Ok((newos_abi::DomainRoleId::Worker, _esr, _elr)) => {}
+        _ => selftest_fail(out, "Phase 2e fault record missing or not for Worker"),
+    }
+    if newos_user_rt::domain_respawn(newos_abi::DomainRoleId::Worker).is_err() {
+        selftest_fail(out, "Phase 2e DomainRespawn(Worker)");
+    }
+    drain_worker_boot_log(log_rx, out);
+    const PROBE: u64 = 0xBEEF_2E00;
+    if newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, PROBE) != Ok((0x5E14, PROBE + 1)) {
+        selftest_fail(out, "Phase 2e respawned worker IPC check");
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2e panic reported as fault and worker respawned: OK"
+    );
+    out.flush();
+}
+
 fn run_phase2b_server_chaos_selftest(out: &mut BufferedConsole<1024>) {
     // Phase 2b All-Server Chaos Respawn & Zero-Leak Verification:
     // Destroy and respawn every isolated permanent server (Shell, Net, Key, Ssh) via its
@@ -1571,7 +1638,7 @@ pub fn main() -> ! {
                 "[supervisor-pd] resumed in fresh TTBR0_EL1 VSpace after PD 0 respawn"
             );
             out.flush();
-            run_root_supervisor(&mut out)
+            run_root_supervisor(&mut out, 0)
         }
         let _ = writeln!(
             out,
@@ -1588,7 +1655,7 @@ pub fn main() -> ! {
     if info.interactive_shell {
         // Standalone `newos-shell-pd` runs in its own isolated EL0 process; PD 0 serves as the
         // minimal root supervisor + hardware watchdog loop.
-        run_root_supervisor(&mut out)
+        run_root_supervisor(&mut out, 0)
     }
 
     // Automated self-test mode (`cargo xtask test`)
@@ -1612,6 +1679,7 @@ pub fn main() -> ! {
     run_phase1_el1_selftest(&mut out);
     run_phase2_worker_chaos_selftest(&mut log_rx, &mut out);
     run_phase2d_reply_right_selftest(&mut log_rx, &mut out);
+    run_phase2e_panic_respawn_selftest(&mut log_rx, &mut out);
     run_phase2b_server_chaos_selftest(&mut out);
     run_phase3a_aarch64_bench(&mut out);
 

@@ -1010,6 +1010,214 @@ impl TryFrom<u64> for ShutdownStatus {
     }
 }
 
+/// Restart policy of the root supervisor: exponential backoff, a restart-intensity limit, and
+/// a circuit breaker that opens when the limit is hit and lets one probe restart through after
+/// a cooldown. Pure state machine over caller-supplied timestamps, so it can be tested on the
+/// host and is the single definition the supervisor runs.
+pub mod supervision {
+    use crate::DomainRoleId;
+
+    /// Number of role slots tracked (`DomainRoleId` discriminants `0..ROLE_COUNT`).
+    pub const ROLE_COUNT: usize = 6;
+    /// Restarts allowed per intensity window before the breaker opens.
+    pub const MAX_RESTARTS_IN_WINDOW: u32 = 5;
+    /// First backoff delay; doubles on every restart in the window.
+    pub const INITIAL_BACKOFF_MS: u64 = 10;
+    /// Upper bound of the backoff delay.
+    pub const MAX_BACKOFF_MS: u64 = 1_000;
+
+    /// What the supervisor should do about a faulted domain.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RestartDecision {
+        /// Wait `delay_ms`, then respawn the domain.
+        Respawn { delay_ms: u64 },
+        /// The breaker is open for this role: do not respawn now. A probe restart becomes
+        /// due after the cooldown (see [`RestartPolicy::take_due_probe`]).
+        Tripped,
+    }
+
+    /// Per-role restart bookkeeping.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RestartPolicy {
+        restarts: [u32; ROLE_COUNT],
+        backoff_ms: [u64; ROLE_COUNT],
+        window_start: [u64; ROLE_COUNT],
+        tripped_at: [Option<u64>; ROLE_COUNT],
+        window_ticks: u64,
+        cooldown_ticks: u64,
+    }
+
+    impl RestartPolicy {
+        /// `window_ticks` is the restart-intensity window and `cooldown_ticks` how long an
+        /// open breaker waits before allowing a probe, both in the caller's time unit.
+        #[must_use]
+        pub const fn new(window_ticks: u64, cooldown_ticks: u64) -> Self {
+            Self {
+                restarts: [0; ROLE_COUNT],
+                backoff_ms: [INITIAL_BACKOFF_MS; ROLE_COUNT],
+                window_start: [0; ROLE_COUNT],
+                tripped_at: [None; ROLE_COUNT],
+                window_ticks,
+                cooldown_ticks,
+            }
+        }
+
+        const fn index(role: DomainRoleId) -> usize {
+            let idx = role as usize;
+            if idx < ROLE_COUNT {
+                idx
+            } else {
+                ROLE_COUNT - 1
+            }
+        }
+
+        /// Whether the breaker is currently open for `role`.
+        #[must_use]
+        pub const fn is_tripped(&self, role: DomainRoleId) -> bool {
+            self.tripped_at[Self::index(role)].is_some()
+        }
+
+        /// Record a fault of `role` at time `now` and decide what to do.
+        pub fn on_fault(&mut self, role: DomainRoleId, now: u64) -> RestartDecision {
+            let idx = Self::index(role);
+            if self.tripped_at[idx].is_some() {
+                return RestartDecision::Tripped;
+            }
+            if now.saturating_sub(self.window_start[idx]) > self.window_ticks {
+                self.window_start[idx] = now;
+                self.restarts[idx] = 0;
+                self.backoff_ms[idx] = INITIAL_BACKOFF_MS;
+            }
+            if self.restarts[idx] >= MAX_RESTARTS_IN_WINDOW {
+                self.tripped_at[idx] = Some(now);
+                return RestartDecision::Tripped;
+            }
+            let delay_ms = self.backoff_ms[idx];
+            self.backoff_ms[idx] = delay_ms.saturating_mul(2).min(MAX_BACKOFF_MS);
+            self.restarts[idx] += 1;
+            RestartDecision::Respawn { delay_ms }
+        }
+
+        /// If some role's breaker has been open for at least the cooldown, close it and
+        /// return that role so the caller can attempt one probe restart. A further fault in
+        /// the new window opens the breaker again straight away.
+        pub fn take_due_probe(&mut self, now: u64) -> Option<DomainRoleId> {
+            for idx in 0..ROLE_COUNT {
+                if let Some(tripped) = self.tripped_at[idx]
+                    && now.saturating_sub(tripped) >= self.cooldown_ticks
+                    && let Some(role) = DomainRoleId::from_u64(idx as u64)
+                {
+                    self.tripped_at[idx] = None;
+                    self.window_start[idx] = now;
+                    self.restarts[idx] = MAX_RESTARTS_IN_WINDOW;
+                    self.backoff_ms[idx] = MAX_BACKOFF_MS;
+                    return Some(role);
+                }
+            }
+            None
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const WINDOW: u64 = 10_000;
+        const COOLDOWN: u64 = 30_000;
+
+        #[test]
+        fn crash_loop_backs_off_then_trips() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            let mut now = 1_000;
+            for want in [10, 20, 40, 80, 160] {
+                assert_eq!(
+                    policy.on_fault(DomainRoleId::Ssh, now),
+                    RestartDecision::Respawn { delay_ms: want }
+                );
+                now += want;
+            }
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Ssh, now),
+                RestartDecision::Tripped
+            );
+            assert!(policy.is_tripped(DomainRoleId::Ssh));
+            // Other roles are unaffected.
+            assert!(!policy.is_tripped(DomainRoleId::Net));
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Net, now),
+                RestartDecision::Respawn { delay_ms: 10 }
+            );
+        }
+
+        #[test]
+        fn tripped_breaker_allows_a_probe_after_the_cooldown() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            let mut now = 0;
+            for _ in 0..MAX_RESTARTS_IN_WINDOW {
+                let _ = policy.on_fault(DomainRoleId::Key, now);
+                now += 1;
+            }
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Key, now),
+                RestartDecision::Tripped
+            );
+            let tripped_at = now;
+            // Not due before the cooldown has elapsed; the domain stays down.
+            assert_eq!(policy.take_due_probe(tripped_at + COOLDOWN - 1), None);
+            assert!(policy.is_tripped(DomainRoleId::Key));
+            // Due exactly once at the cooldown.
+            let probe_time = tripped_at + COOLDOWN;
+            assert_eq!(policy.take_due_probe(probe_time), Some(DomainRoleId::Key));
+            assert_eq!(policy.take_due_probe(probe_time), None);
+            assert!(!policy.is_tripped(DomainRoleId::Key));
+            // If the probed domain crashes again within the window, the breaker reopens
+            // immediately instead of starting another fast crash loop.
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Key, probe_time + 5),
+                RestartDecision::Tripped
+            );
+            assert_eq!(policy.take_due_probe(probe_time + 5 + COOLDOWN - 1), None);
+            assert_eq!(
+                policy.take_due_probe(probe_time + 5 + COOLDOWN),
+                Some(DomainRoleId::Key)
+            );
+        }
+
+        #[test]
+        fn a_probe_that_survives_the_window_restores_normal_backoff() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            for now in 0..=u64::from(MAX_RESTARTS_IN_WINDOW) {
+                let _ = policy.on_fault(DomainRoleId::Shell, now);
+            }
+            let probe_time = u64::from(MAX_RESTARTS_IN_WINDOW) + COOLDOWN;
+            assert_eq!(policy.take_due_probe(probe_time), Some(DomainRoleId::Shell));
+            // A fault long after the probe starts a fresh window with the initial backoff.
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Shell, probe_time + WINDOW + 1),
+                RestartDecision::Respawn {
+                    delay_ms: INITIAL_BACKOFF_MS
+                }
+            );
+        }
+
+        #[test]
+        fn faults_spread_beyond_the_window_never_trip() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            let mut now = 0;
+            for _ in 0..20 {
+                assert_eq!(
+                    policy.on_fault(DomainRoleId::Net, now),
+                    RestartDecision::Respawn {
+                        delay_ms: INITIAL_BACKOFF_MS
+                    }
+                );
+                now += WINDOW + 1;
+            }
+            assert!(!policy.is_tripped(DomainRoleId::Net));
+        }
+    }
+}
+
 /// Command words understood by `newos-worker-pd`, the IPC echo and fault-injection domain used
 /// by the on-target self-tests, and the words it sends back on `CapId::BOOTSTRAP_LOG_EP`.
 ///
@@ -1026,6 +1234,9 @@ pub mod worker_ipc {
     pub const CALL_WORD: u64 = 0xFF00_CA11_0000_0001;
     /// Sent by the worker on `BOOTSTRAP_LOG_EP` once its call has returned.
     pub const CALL_DONE_WORD: u64 = 0xFF00_CA11_0000_0002;
+    /// Sent to the worker's endpoint: panic. Exercises the path from a Rust panic in a
+    /// protection domain to the supervisor's fault notification.
+    pub const CMD_PANIC: u64 = 0xCA11_5E1F_0000_0003;
     /// Base of the value reported when the worker's call failed.
     pub const CALL_FAILED_BASE: u64 = 0xFA11_0000_0000_0000;
 

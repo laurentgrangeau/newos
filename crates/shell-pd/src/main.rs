@@ -213,5 +213,7 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     let mut out = BufferedConsole::<128>::new();
     let _ = out.write_str("[newos-shell-pd] PANIC in isolated EL0 shell; exiting for respawn\n");
     out.flush();
-    newos_user_rt::thread_exit()
+    // Fault rather than exit: only a fault is reported to the supervisor, which respawns
+    // this domain. A plain `ThreadExit` would leave the shell down until reboot.
+    newos_user_rt::trigger_user_fault()
 }
