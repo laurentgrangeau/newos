@@ -1512,6 +1512,12 @@ pub mod supervisor_notif {
     pub const SHUTDOWN_MASK: u64 = SHUTDOWN_OK | SHUTDOWN_FAIL | REBOOT;
     /// Stamped by EL1 on PD 0's `BOOTSTRAP_FAULT_NOTIF` after a fresh-VSpace `supervisor-pd` respawn.
     pub const SUPERVISOR_RESPAWNED_BIT: u64 = 1u64 << 11;
+    /// Stamped by EL1 on PD 0's `BOOTSTRAP_FAULT_NOTIF` when `supervisor-pd` itself faulted and
+    /// was redirected to its registered recovery handler. Deliberately outside
+    /// [`FAULT_PD_MASK`], so it can never be read as "protection domain N faulted".
+    pub const SUPERVISOR_SELF_FAULT_BIT: u64 = 1u64 << 12;
+    const _: () = assert!(SUPERVISOR_SELF_FAULT_BIT & (FAULT_PD_MASK | SHUTDOWN_MASK) == 0);
+    const _: () = assert!(SUPERVISOR_SELF_FAULT_BIT != SUPERVISOR_RESPAWNED_BIT);
     /// Combined wait mask used by `newos-supervisor-pd` in `run_root_supervisor`.
     pub const WAIT_MASK: u64 = FAULT_PD_MASK | SHUTDOWN_MASK;
 

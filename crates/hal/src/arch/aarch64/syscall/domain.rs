@@ -11,8 +11,8 @@ use newos_kernel_core::sched::Scheduler;
 
 use super::arch_state::{
     __newos_el0_enter_frame, FpState, TrapFrame, arm_virtual_timer, arm_virtual_timer_cval,
-    disable_virtual_timer, enable_fp_simd, init_preempt_timer, mask_local_irqs, read_cntvct,
-    read_tpidr_el0, restore_fp_state, save_fp_state, switch_ttbr0, wfi_unmask_cycle,
+    clear_ttbr0, disable_virtual_timer, enable_fp_simd, init_preempt_timer, mask_local_irqs,
+    read_cntvct, read_tpidr_el0, restore_fp_state, save_fp_state, switch_ttbr0, wfi_unmask_cycle,
     write_tpidr_el0,
 };
 use super::{DOMAINS, MAX_CPUS, MAX_DOMAINS, TIMER_TICK_INTERVAL, current_cpu_idx};
@@ -234,7 +234,11 @@ impl DomainTable {
             dom.frame = *frame;
             save_fp_state(&mut dom.fp);
             dom.tpidr_el0 = read_tpidr_el0();
-            dom.exec = ExecutionState::Detached;
+            dom.exec = if matches!(dom.exec, ExecutionState::PendingDestroy { .. }) {
+                ExecutionState::ReadyToDestroy
+            } else {
+                ExecutionState::Detached
+            };
         }
         self.cpu_current[cpu] = None;
         false
@@ -317,9 +321,15 @@ pub(super) fn context_switch(
         from_dom.frame = *frame;
         from_dom.tpidr_el0 = read_tpidr_el0();
         save_fp_state(&mut from_dom.fp);
-        from_dom.exec = ExecutionState::Detached;
-        if from_dom.wait == WaitState::Runnable {
-            table.sched.mark_ready(from);
+        // A domain marked for destruction that leaves its CPU voluntarily must stay
+        // unschedulable: it becomes `ReadyToDestroy`, never `Detached`.
+        if matches!(from_dom.exec, ExecutionState::PendingDestroy { .. }) {
+            from_dom.exec = ExecutionState::ReadyToDestroy;
+        } else {
+            from_dom.exec = ExecutionState::Detached;
+            if from_dom.wait == WaitState::Runnable {
+                table.sched.mark_ready(from);
+            }
         }
     }
     if let Some(to_dom) = table.domains.get_mut(to).and_then(Option::as_mut) {
@@ -376,36 +386,46 @@ pub(super) fn wake_expired_timers_locked(table: &mut DomainTable, now: u64) -> b
     woke_any
 }
 
-/// If any thread is blocked in `WaitingNotif` on `notif_id` with a mask intersecting the pending
-/// bits, consume the matched bits into its `TrapFrame` and wake it. Caller holds `DOMAINS -> IPC_STATE`.
+/// Wake every thread blocked in `WaitingNotif` on `notif_id` whose mask selects a pending bit,
+/// handing each the bits it matched. Returns whether any thread was woken.
+/// Caller holds `DOMAINS -> IPC_STATE`.
 pub(super) fn wake_notif_waiter_locked(
     table: &mut DomainTable,
     ipc: &mut KernelIpcState,
     notif_id: u32,
 ) -> bool {
+    let mut waiters = [(0usize, 0u64); MAX_DOMAINS];
+    let mut waiter_count = 0;
     let limit = table.count.min(MAX_DOMAINS);
-    for pd_id in 0..limit {
-        let Some(dom) = table.domains[pd_id].as_mut() else {
-            continue;
-        };
-        if let WaitState::WaitingNotif {
-            notif_id: wait_id,
-            mask,
-            ..
-        } = dom.wait
+    for (pd_id, slot) in table.domains.iter().enumerate().take(limit) {
+        if let Some(dom) = slot
+            && let WaitState::WaitingNotif {
+                notif_id: wait_id,
+                mask,
+                ..
+            } = dom.wait
             && wait_id == notif_id
-            && let Ok(matched) = ipc.notify_consume_mask(notif_id, mask)
-            && matched != 0
         {
-            dom.frame.x[0] = 0;
-            dom.frame.x[1] = matched;
-            dom.frame.x[2] = 0;
-            table.set_wait_state(pd_id, WaitState::Runnable);
-            let _ = table.sched.wake_slot(pd_id);
-            return true;
+            waiters[waiter_count] = (pd_id, mask);
+            waiter_count += 1;
         }
     }
-    false
+    let mut served = [(0usize, 0u64); MAX_DOMAINS];
+    let mut served_count = 0;
+    ipc.notify_distribute(notif_id, &waiters[..waiter_count], |pd_id, bits| {
+        served[served_count] = (pd_id, bits);
+        served_count += 1;
+    });
+    for &(pd_id, bits) in &served[..served_count] {
+        if let Some(dom) = table.domains[pd_id].as_mut() {
+            dom.frame.x[0] = 0;
+            dom.frame.x[1] = bits;
+            dom.frame.x[2] = 0;
+        }
+        table.set_wait_state(pd_id, WaitState::Runnable);
+        let _ = table.sched.wake_slot(pd_id);
+    }
+    served_count > 0
 }
 
 /// Park this CPU in low-power WFI until another runnable EL0 protection domain can be claimed (`P2`/`P9`).
@@ -414,6 +434,9 @@ pub(super) fn wake_notif_waiter_locked(
 pub(super) fn park_cpu_until_runnable(frame: &mut TrapFrame) {
     let this_cpu = current_cpu_idx();
     disable_virtual_timer();
+    // This CPU is leaving whatever domain it was running. Detach from that domain's page
+    // tables now: they may be torn down and their frames reused while the CPU is parked.
+    clear_ttbr0();
     loop {
         // Mask IRQs before checking runnable state and entering `wfi` to close the lost-wakeup
         // window (`P9`): on AArch64, `wfi` wakes on any pending IRQ even when `PSTATE.I == 1`.

@@ -30,6 +30,7 @@ use super::{
     DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, IS_QEMU_VIRT, MAX_DOMAINS, NET_MMIO_LEN,
     NET_MMIO_VIRT, RNG_MMIO_LEN, RNG_MMIO_VIRT, RUNTIME_UNTYPED, current_cpu_idx, domain_asid,
 };
+use crate::arch::aarch64::gic;
 use crate::arch::aarch64::paging::{self, ReclaimedFrameKind};
 #[cfg(feature = "userspace")]
 use crate::arch::aarch64::serial;
@@ -491,6 +492,11 @@ pub(super) fn handle_domain_destroy(cur_pd: usize, a0: u64) -> Result<u64, SysEr
             target_dom.exec = ExecutionState::PendingDestroy { cpu_id };
             let _ = table.sched.block_slot(target_pd);
             drop(table);
+            // Interrupt the core that is running the target so it deschedules it now instead
+            // of at its next timer tick.
+            if cpu_id < 8 && cpu_id != current_cpu_idx() {
+                gic::send_sgi(gic::SGI_RESCHEDULE, 1u8 << cpu_id);
+            }
             smp::wake_idle_aps();
             Err(SysError::WouldBlock)
         }

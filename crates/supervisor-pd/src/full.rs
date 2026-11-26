@@ -541,7 +541,7 @@ extern "C" fn supervisor_recover() -> ! {
                 out.flush();
                 let _ = newos_user_rt::set_fault_handler(supervisor_recover);
                 run_root_supervisor(&mut out)
-            } else if bits == (1 << 6) {
+            } else if bits == newos_abi::supervisor_notif::SUPERVISOR_SELF_FAULT_BIT {
                 let _ = writeln!(
                     out,
                     "[supervisor-pd] EL0 fault isolation & supervisor recovery: OK (fault_bits={bits:#x})"

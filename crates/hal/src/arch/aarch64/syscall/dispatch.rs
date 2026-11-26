@@ -84,16 +84,22 @@ fn handle_el0_fault(frame: &mut TrapFrame, esr: u64, ec: u64) {
             })
     };
     if let Some(handler) = fault_handler {
-        let elr = frame.elr_el1;
-        let mut s = serial::Pl011::new();
-        let _ = writeln!(
-            s,
-            "[newos-hal] caught EL0 fault (EC={ec:#x}, ELR={elr:#018x}) -> kernel healthy, redirecting to EL0 supervisor"
-        );
-        // Signal fault notification in supervisor PD 0
-        let _ = IPC_STATE
-            .lock()
-            .notify_signal_for(0, CapId::BOOTSTRAP_FAULT_NOTIF, 1u64 << 6);
+        // Only the supervisor's own recovery is reported, on a bit outside the per-domain
+        // fault mask. Any other domain that handles its own fault does so silently: it must
+        // not be able to forge "protection domain N faulted" or flood the console from EL1.
+        if cur_pd == 0 {
+            let elr = frame.elr_el1;
+            let mut s = serial::Pl011::new();
+            let _ = writeln!(
+                s,
+                "[newos-hal] caught EL0 fault (EC={ec:#x}, ELR={elr:#018x}) -> kernel healthy, redirecting to EL0 supervisor"
+            );
+            let _ = IPC_STATE.lock().notify_signal_for(
+                0,
+                CapId::BOOTSTRAP_FAULT_NOTIF,
+                newos_abi::supervisor_notif::SUPERVISOR_SELF_FAULT_BIT,
+            );
+        }
         // Scrub all GPRs and NEON/FP registers, then restore clean Shadow Call Stack (`x18`).
         frame.x = [0; 31];
         frame.x[18] = rec_shadow_sp;

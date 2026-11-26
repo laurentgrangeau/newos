@@ -860,7 +860,11 @@ impl KernelIpcState {
     }
 
     /// Validate a `Notification` capability in `pd_id`'s `CSpace` for `NotifySignal`, returning
-    /// `(notif_id, effective_badge)` where `effective_badge` incorporates any immutable cap badge.
+    /// `(notif_id, effective_badge)`.
+    ///
+    /// A badged capability signals exactly its own badge and ignores the caller's bits: minting
+    /// a badged `Notification` capability is how a signaller is confined to fixed bits. An
+    /// unbadged capability signals whatever bits the caller passes.
     ///
     /// # Errors
     /// - [`SysError::InvalidArgument`] if `pd_id` is invalid, `cap_id` is not a `Notification`, or its ID is out of range.
@@ -879,11 +883,7 @@ impl KernelIpcState {
         if (id as usize) >= MAX_NOTIFICATIONS {
             return Err(SysError::InvalidArgument);
         }
-        let effective = if cap.badge != 0 {
-            cap.badge | badge
-        } else {
-            badge
-        };
+        let effective = if cap.badge != 0 { cap.badge } else { badge };
         Ok((id, effective))
     }
 
@@ -900,6 +900,33 @@ impl KernelIpcState {
         *slot |= badge;
         self.stats.notify_signals = self.stats.notify_signals.wrapping_add(1);
         Ok(*slot)
+    }
+
+    /// Hand the pending bits of `notif_id` to `waiters` (`(who, mask)` pairs) in order. Each
+    /// waiter consumes the pending bits its mask selects, and `on_wake(who, bits)` is invoked
+    /// for every waiter that received at least one bit. Every waiter with a matching bit is
+    /// served, not just the first. Returns how many were served.
+    pub fn notify_distribute(
+        &mut self,
+        notif_id: u32,
+        waiters: &[(usize, u64)],
+        mut on_wake: impl FnMut(usize, u64),
+    ) -> usize {
+        let mut served = 0;
+        for &(who, mask) in waiters {
+            if mask == 0 {
+                continue;
+            }
+            match self.notify_consume_mask(notif_id, mask) {
+                Ok(0) => {}
+                Ok(bits) => {
+                    on_wake(who, bits);
+                    served += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        served
     }
 
     /// Atomically consume `(word & mask)` from notification `notif_id`, preserving unmatched bits.
@@ -1015,21 +1042,10 @@ impl KernelIpcState {
         cap_id: CapId,
         badge: u64,
     ) -> Result<(), SysError> {
-        let (id, cap_badge) = {
-            let cap = self.cspace(pd_id)?.lookup(cap_id, Rights::WRITE)?;
-            let CapObject::Notification { id } = cap.object else {
-                return Err(SysError::InvalidArgument);
-            };
-            (id as usize, cap.badge)
-        };
-        let slot = self
-            .notifications
-            .get_mut(id)
-            .ok_or(SysError::InvalidArgument)?;
-        let effective_badge = if cap_badge != 0 { cap_badge } else { badge };
-        *slot |= effective_badge;
-        self.stats.notify_signals = self.stats.notify_signals.wrapping_add(1);
-        Ok(())
+        // One definition of what a signal through a capability means, shared with the
+        // `NotifySignal` syscall path.
+        let (id, effective_badge) = self.resolve_notify_signal_for(pd_id, cap_id, badge)?;
+        self.notify_signal_id(id, effective_badge).map(|_| ())
     }
 
     /// Bitwise-OR `badge` into a `Notification` in PD 0's root `CSpace`.
@@ -1990,6 +2006,66 @@ mod tests {
         // root capability is the `Thread` at fixed slot 42.
         assert!(ipc.root_cspace.has_live_object(cnode_obj));
         assert_eq!(ipc.root_cspace.occupied_count(), root_caps_before + 1);
+    }
+
+    #[test]
+    fn badged_notification_cap_signals_only_its_badge_on_the_syscall_path() {
+        let mut ipc = KernelIpcState::new();
+        let (notif, _ep, _fault) = ipc.init_bootstrap_caps(None).unwrap();
+        let slot = ipc.root_cspace.find_free_slot().unwrap();
+        let badged = ipc
+            .root_cspace
+            .mint(notif, slot, Rights::WRITE, Some(0b0100))
+            .unwrap();
+        // The holder of the badged capability asks for every bit: it gets only its badge.
+        let (id, effective) = ipc.resolve_notify_signal_for(0, badged, u64::MAX).unwrap();
+        assert_eq!(effective, 0b0100);
+        ipc.notify_signal_id(id, effective).unwrap();
+        assert_eq!(ipc.notify_poll(notif), Ok(0b0100));
+        // The capability-taking helper agrees with the syscall path.
+        ipc.notify_signal_for(0, badged, u64::MAX).unwrap();
+        assert_eq!(ipc.notify_poll(notif), Ok(0b0100));
+        // An unbadged capability signals the caller's bits unchanged.
+        assert_eq!(
+            ipc.resolve_notify_signal_for(0, notif, 0b1010),
+            Ok((id, 0b1010))
+        );
+    }
+
+    #[test]
+    fn notify_distribute_serves_every_waiter_with_a_matching_bit() {
+        let mut ipc = KernelIpcState::new();
+        let mut served = [(usize::MAX, 0u64); 4];
+        let mut n = 0;
+        // Disjoint masks, one signal carrying both bits: both waiters are served.
+        ipc.notify_signal_id(3, 0b11).unwrap();
+        let count = ipc.notify_distribute(3, &[(1, 0b01), (2, 0b10)], |who, bits| {
+            served[n] = (who, bits);
+            n += 1;
+        });
+        assert_eq!(count, 2);
+        assert_eq!(&served[..n], &[(1, 0b01), (2, 0b10)]);
+        assert_eq!(ipc.notify_consume_mask(3, u64::MAX), Ok(0));
+
+        // Overlapping masks: the first waiter takes the shared bit, the second still gets
+        // the bit only it asked for, and a waiter with nothing pending is skipped.
+        n = 0;
+        ipc.notify_signal_id(3, 0b111).unwrap();
+        let count = ipc.notify_distribute(
+            3,
+            &[(5, 0b011), (6, 0b110), (7, 0b1000), (4, 0)],
+            |who, bits| {
+                served[n] = (who, bits);
+                n += 1;
+            },
+        );
+        assert_eq!(count, 2);
+        assert_eq!(&served[..n], &[(5, 0b011), (6, 0b100)]);
+
+        // Nothing pending: nobody is served. An invalid notification serves nobody.
+        assert_eq!(ipc.notify_distribute(3, &[(1, 0b1)], |_, _| {}), 0);
+        let bad = u32::try_from(MAX_NOTIFICATIONS).unwrap();
+        assert_eq!(ipc.notify_distribute(bad, &[(1, 0b1)], |_, _| {}), 0);
     }
 
     #[test]
