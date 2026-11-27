@@ -15,13 +15,14 @@ use newos_rng::csprng::verify_entropy_health;
 use newos_ssh_proto::wire::WireReader;
 use std::path::Path;
 
-/// Regression H3 + N6 + M12: Token bucket burst allows 4 KEX signs, rate-limits the 5th,
-/// and unflushable 2048-bit Bloom filter rejects replayed exchange hashes even after 80+ KEXes.
+/// Regression H3 + N6 + M12: the token bucket allows a burst of 4 KEX signs and rate-limits
+/// the 5th, and a replayed transcript hash can never reproduce an earlier exchange hash, however
+/// many handshakes happen in between (the vault derives each exchange hash from its own nonce).
 #[test]
-fn regression_h3_n6_m12_key_vault_rate_limit_and_unflushable_replay_guard() {
+fn regression_h3_n6_m12_key_vault_rate_limit_and_replay_freshness() {
     let mut vault = KeyVault::new(DeterministicTestEntropy(0xCAFE_0001), b"reg-m12", &[]).unwrap();
-    let first = sha3_512(b"reg-first-kex");
-    assert!(vault.sign_kex_hash(&first, 1_000).is_ok());
+    let first_transcript = sha3_512(b"reg-first-kex");
+    let first = vault.sign_kex_hash(&first_transcript, 1_000).unwrap();
     for i in 1u8..4 {
         assert!(vault.sign_kex_hash(&sha3_512(&[i]), 1_050).is_ok());
     }
@@ -37,10 +38,9 @@ fn regression_h3_n6_m12_key_vault_rate_limit_and_unflushable_replay_guard() {
                 .is_ok()
         );
     }
-    assert_eq!(
-        vault.sign_kex_hash(&first, 100_000).err(),
-        Some(VaultError::SessionIdMismatch)
-    );
+    let replay = vault.sign_kex_hash(&first_transcript, 100_000).unwrap();
+    assert_ne!(replay.exchange_hash, first.exchange_hash);
+    assert_ne!(replay.nonce, first.nonce);
 }
 
 /// Regression N12: Linear counter TRNG fault (0,1,2,...) must fail NIST SP 800-90B health checks.

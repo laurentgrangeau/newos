@@ -273,9 +273,50 @@ impl crate::Xof for Shake256 {
     }
 }
 
+/// Bytes of the fresh value the key vault contributes to every key exchange.
+pub const KEX_NONCE_BYTES: usize = 32;
+
+const KEX_BIND_DOMAIN: &[u8; 21] = b"newos-ssh-kex-bind-v1";
+
+/// Exchange hash of one key exchange: the hash of the handshake transcript bound to a nonce
+/// the key vault drew for this exchange alone.
+///
+/// The vault computes this itself from a nonce nobody else chose, so every exchange hash it
+/// signs is new by construction. That is what stops a recorded login from being replayed
+/// against it: an old exchange hash can never be produced again.
+#[must_use]
+pub fn kex_exchange_hash(
+    transcript_hash: &[u8; DIGEST_BYTES],
+    vault_nonce: &[u8; KEX_NONCE_BYTES],
+) -> [u8; DIGEST_BYTES] {
+    let mut input = [0u8; 21 + DIGEST_BYTES + KEX_NONCE_BYTES];
+    input[..21].copy_from_slice(KEX_BIND_DOMAIN);
+    input[21..21 + DIGEST_BYTES].copy_from_slice(transcript_hash);
+    input[21 + DIGEST_BYTES..].copy_from_slice(vault_nonce);
+    sha3_512(&input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kex_exchange_hash_depends_on_transcript_and_nonce() {
+        let t1 = sha3_512(b"transcript-1");
+        let t2 = sha3_512(b"transcript-2");
+        let n1 = [1u8; KEX_NONCE_BYTES];
+        let n2 = [2u8; KEX_NONCE_BYTES];
+        let h = kex_exchange_hash(&t1, &n1);
+        assert_eq!(h, kex_exchange_hash(&t1, &n1));
+        assert_ne!(h, kex_exchange_hash(&t1, &n2));
+        assert_ne!(h, kex_exchange_hash(&t2, &n1));
+        // Not the bare transcript hash, and not a plain hash of the two parts joined.
+        assert_ne!(h, t1);
+        let mut joined = [0u8; DIGEST_BYTES + KEX_NONCE_BYTES];
+        joined[..DIGEST_BYTES].copy_from_slice(&t1);
+        joined[DIGEST_BYTES..].copy_from_slice(&n1);
+        assert_ne!(h, sha3_512(&joined));
+    }
 
     /// Deterministic, non-repeating test input.
     fn pattern(buf: &mut [u8]) {

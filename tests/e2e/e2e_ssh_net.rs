@@ -10,7 +10,7 @@ use newos_key_vault::KeyVault;
 use newos_rng::EntropySource;
 use newos_shell_core::shell::{Shell, ShellHost, SysInfo};
 use newos_ssh_proto::wire::MAX_PACKET_BODY;
-use newos_ssh_proto::{ClientState, KeyVaultClient, SshClient, SshError, SshServer};
+use newos_ssh_proto::{ClientState, KexSignature, KeyVaultClient, SshClient, SshError, SshServer};
 use newos_storage::{BlockDevice, SECTOR_SIZE, read_caos_snapshot, write_caos_snapshot};
 
 /// Bridges `newos-ssh-proto::KeyVaultClient` directly to the real `newos-key-vault::KeyVault`.
@@ -36,10 +36,14 @@ impl<E: EntropySource> KeyVaultClient for RealKeyVaultAdapter<E> {
         Ok(out)
     }
 
-    fn sign_kex_hash(&mut self, hash64: &[u8; 64]) -> Result<[u8; MLDSA87_SIG_BYTES], SshError> {
+    fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError> {
         self.clock_ms += 1_000;
         self.vault
-            .sign_kex_hash(hash64, self.clock_ms)
+            .sign_kex_hash(transcript_hash, self.clock_ms)
+            .map(|signed| KexSignature {
+                signature: signed.signature,
+                nonce: signed.nonce,
+            })
             .map_err(|_| SshError::VaultError)
     }
 

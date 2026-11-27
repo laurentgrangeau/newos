@@ -17,7 +17,7 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use newos_abi::key_ipc::{MLDSA87_PK_BYTES, MLDSA87_SIG_BYTES};
 use newos_abi::{CapId, SysError, key_ipc, log_ipc, net_ipc};
-use newos_ssh_proto::{KeyVaultClient, SshError, SshServer};
+use newos_ssh_proto::{KexSignature, KeyVaultClient, SshError, SshServer};
 use newos_user_rt::IpcLogConsole;
 
 fn ipc_call_retry(ep: CapId, word: u64) -> Result<u64, SysError> {
@@ -71,7 +71,7 @@ impl KeyVaultClient for IpcKeyVault {
         Ok(out)
     }
 
-    fn sign_kex_hash(&mut self, hash64: &[u8; 64]) -> Result<[u8; MLDSA87_SIG_BYTES], SshError> {
+    fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError> {
         if ipc_call_retry(
             CapId::BOOTSTRAP_KEY_EP,
             key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_RESET, 0),
@@ -79,7 +79,7 @@ impl KeyVaultClient for IpcKeyVault {
         {
             return Err(SshError::VaultError);
         }
-        for chunk in hash64.chunks(key_ipc::MAX_CHUNK_BYTES) {
+        for chunk in transcript_hash.chunks(key_ipc::MAX_CHUNK_BYTES) {
             if ipc_call_retry(
                 CapId::BOOTSTRAP_KEY_EP,
                 key_ipc::encode_chunk_req(key_ipc::OP_SIGN_KEX_PUSH_BASE, chunk),
@@ -109,7 +109,22 @@ impl KeyVaultClient for IpcKeyVault {
             let take = (MLDSA87_SIG_BYTES - off).min(8);
             sig[off..off + take].copy_from_slice(&bytes[..take]);
         }
-        Ok(sig)
+        // The nonce the vault bound this signature to; the client needs it to derive the
+        // same exchange hash.
+        let mut nonce = [0u8; newos_abi::sha3::KEX_NONCE_BYTES];
+        for (i, word) in nonce.chunks_mut(8).enumerate() {
+            let idx = u32::try_from(i).map_err(|_| SshError::VaultError)?;
+            let w = ipc_call_retry(
+                CapId::BOOTSTRAP_KEY_EP,
+                key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, idx),
+            )
+            .map_err(|_| SshError::VaultError)?;
+            word.copy_from_slice(&w.to_le_bytes());
+        }
+        Ok(KexSignature {
+            signature: sig,
+            nonce,
+        })
     }
 
     fn verify_user_auth(

@@ -24,7 +24,7 @@ use ml_kem::{
     B32 as KemB32, Ciphertext, DecapsulationKey1024, EncapsulationKey1024, MlKem1024, Seed,
 };
 use newos_abi::key_ipc::{MLDSA87_PK_BYTES, MLDSA87_SIG_BYTES};
-use newos_abi::sha3::{sha3_512, shake256};
+use newos_abi::sha3::{KEX_NONCE_BYTES, kex_exchange_hash, sha3_512, shake256};
 use wire::{MAX_PACKET_BODY, WireReader, WireWriter};
 use zeroize::Zeroize;
 
@@ -120,6 +120,15 @@ impl core::error::Error for SshError {}
 
 /// Abstract cryptographic vault interface implemented by `newos-ssh-pd` over `BOOTSTRAP_KEY_EP`
 /// (and by direct in-process `KeyVault` in host unit/E2E tests).
+/// A host signature over one key exchange, with the vault nonce it is bound to.
+#[derive(Clone)]
+pub struct KexSignature {
+    /// ML-DSA-87 signature over `kex_exchange_hash(transcript_hash, nonce)`.
+    pub signature: [u8; MLDSA87_SIG_BYTES],
+    /// Nonce the vault drew for this exchange; sent to the client in the KEX reply.
+    pub nonce: [u8; KEX_NONCE_BYTES],
+}
+
 pub trait KeyVaultClient {
     /// Retrieve the server's 2592-byte ML-DSA-87 host public key.
     ///
@@ -135,12 +144,13 @@ pub trait KeyVaultClient {
     /// Returns [`SshError::VaultError`] if the vault random budget is exhausted or IPC fails.
     fn random_32(&mut self) -> Result<[u8; 32], SshError>;
 
-    /// Sign the 64-byte KEX exchange hash `hash64` under `CTX_KEX`.
+    /// Sign one key exchange. The vault draws a fresh nonce, derives the exchange hash
+    /// `kex_exchange_hash(transcript_hash, nonce)` and signs it under `CTX_KEX`.
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::VaultError`] if signing is rate-limited, replayed, or IPC fails.
-    fn sign_kex_hash(&mut self, hash64: &[u8; 64]) -> Result<[u8; MLDSA87_SIG_BYTES], SshError>;
+    /// Returns [`SshError::VaultError`] if signing is rate-limited or IPC fails.
+    fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError>;
 
     /// Verify a client's ML-DSA-87 userauth signature against the vault's authorized keys.
     ///
@@ -821,7 +831,7 @@ impl SshServer {
 
         let kex_res = (|| -> Result<_, SshError> {
             let host_pk = vault.host_public_key()?;
-            let h = compute_exchange_hash(&ExchangeHashInput {
+            let transcript_hash = compute_exchange_hash(&ExchangeHashInput {
                 v_c: &self.client_banner[..self.client_banner_len],
                 v_s: SSH_BANNER_NO_CRLF,
                 i_c: &self.client_kexinit[..self.client_kexinit_len],
@@ -831,10 +841,13 @@ impl SshServer {
                 q_s: ct.as_slice(),
                 k_shared_hash: &k_hash,
             })?;
-            let sig = vault.sign_kex_hash(&h)?;
-            Ok((host_pk, sig, h))
+            // The vault binds the transcript to a nonce of its own, so the exchange hash (and
+            // with it the session identifier) is fresh by construction.
+            let signed = vault.sign_kex_hash(&transcript_hash)?;
+            let h = kex_exchange_hash(&transcript_hash, &signed.nonce);
+            Ok((host_pk, signed, h))
         })();
-        let (host_pk, sig, h) = match kex_res {
+        let (host_pk, signed, h) = match kex_res {
             Ok(v) => v,
             Err(e) => {
                 k_hash.zeroize();
@@ -854,7 +867,8 @@ impl SshServer {
         w.write_u8(MSG_KEX_MLKEM_REPLY)?;
         w.write_string(&host_pk)?;
         w.write_string(ct.as_slice())?;
-        w.write_string(&sig)?;
+        w.write_string(&signed.signature)?;
+        w.write_string(&signed.nonce)?;
         let rlen = w.len();
         self.send_packet(&reply[..rlen])?;
 
@@ -1465,12 +1479,16 @@ impl SshClient {
         let host_pk = r.read_string()?;
         let ct_bytes = r.read_string()?;
         let sig_bytes = r.read_string()?;
+        let nonce_bytes = r.read_string()?;
         if host_pk.len() != MLDSA87_PK_BYTES
             || ct_bytes.len() != MLKEM1024_CT_BYTES
             || sig_bytes.len() != MLDSA87_SIG_BYTES
+            || nonce_bytes.len() != KEX_NONCE_BYTES
         {
             return Err(SshError::MalformedPacket);
         }
+        let mut vault_nonce = [0u8; KEX_NONCE_BYTES];
+        vault_nonce.copy_from_slice(nonce_bytes);
         let fp = sha3_512(host_pk);
         if let Some(expected) = self.expected_fingerprint
             && fp != expected
@@ -1487,7 +1505,7 @@ impl SshClient {
         ss.zeroize();
 
         let verify_res = (|| {
-            let h = compute_exchange_hash(&ExchangeHashInput {
+            let transcript_hash = compute_exchange_hash(&ExchangeHashInput {
                 v_c: SSH_BANNER_NO_CRLF,
                 v_s: &self.server_banner[..self.server_banner_len],
                 i_c: &self.client_kexinit[..self.client_kexinit_len],
@@ -1497,6 +1515,7 @@ impl SshClient {
                 q_s: ct_bytes,
                 k_shared_hash: &k_hash,
             })?;
+            let h = kex_exchange_hash(&transcript_hash, &vault_nonce);
 
             // Verify server's ML-DSA-87 KEX signature under FIPS 204 CTX_KEX
             let mut pk_arr = EncodedVerifyingKey::<MlDsa87>::default();
@@ -1607,19 +1626,19 @@ mod tests {
             Ok([self.counter; 32])
         }
 
-        fn sign_kex_hash(
-            &mut self,
-            hash64: &[u8; 64],
-        ) -> Result<[u8; MLDSA87_SIG_BYTES], SshError> {
+        fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError> {
+            self.counter = self.counter.wrapping_add(1);
+            let nonce = [self.counter; KEX_NONCE_BYTES];
+            let exchange_hash = kex_exchange_hash(transcript_hash, &nonce);
             let prefix = [0u8, CTX_KEX_LEN];
             let sig = self
                 .host_sk
                 .expanded_key()
-                .sign_internal(&[&prefix, CTX_KEX, hash64], &DsaB32::default());
-            let mut out = [0u8; MLDSA87_SIG_BYTES];
-            out.copy_from_slice(sig.encode().as_slice());
-            self.pending_sid = Some(*hash64);
-            Ok(out)
+                .sign_internal(&[&prefix, CTX_KEX, &exchange_hash], &DsaB32::default());
+            let mut signature = [0u8; MLDSA87_SIG_BYTES];
+            signature.copy_from_slice(sig.encode().as_slice());
+            self.pending_sid = Some(exchange_hash);
+            Ok(KexSignature { signature, nonce })
         }
 
         fn verify_user_auth(

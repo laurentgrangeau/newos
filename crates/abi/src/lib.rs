@@ -1790,6 +1790,9 @@ pub mod key_ipc {
     pub const OP_VERIFY_PUSH_SIG_BASE: u8 = 0x40; // 0x40..=0x47 carries 0..=7 bytes
     pub const OP_VERIFY_COMMIT: u8 = 0x07;
     pub const OP_CLOSE_SESSION: u8 = 0x08;
+    /// Read word `idx` (`0..4`) of the 32-byte nonce the vault drew for the signature made by
+    /// the last `OP_SIGN_KEX_COMMIT`.
+    pub const OP_SIGN_KEX_READ_NONCE_WORD: u8 = 0x09;
 
     /// Reply status codes.
     pub const REPLY_DENIED: u64 = 0;
