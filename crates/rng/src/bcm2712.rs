@@ -21,6 +21,10 @@ pub const REG_FIFO_COUNT: u64 = 0x24;
 pub const CTRL_RBGEN: u32 = 1 << 0;
 pub const SOFT_RESET_BIT: u32 = 1 << 0;
 pub const INT_MASTER_FAIL_LOCKOUT: u32 = 1 << 31;
+/// `RNG_INT_STATUS` bit 5: the block's built-in statistical test failed.
+pub const INT_NIST_FAIL: u32 = 1 << 5;
+/// Status bits that mean the block's output must not be used.
+pub const INT_FAULT_MASK: u32 = INT_MASTER_FAIL_LOCKOUT | INT_NIST_FAIL;
 pub const FIFO_COUNT_MASK: u32 = 0xFF;
 
 const WARMUP_WORDS: usize = 4;
@@ -35,8 +39,8 @@ pub struct Bcm2712Rng200<T: RngTransport> {
 impl<T: RngTransport> Bcm2712Rng200<T> {
     /// Initialize and warm up the BCM2712 `iproc-rng200` hardware block.
     ///
-    /// Fails closed if the MMIO capability is missing, the hardware reports a lockout fault
-    /// that does not clear on soft reset, or the FIFO stalls during warm-up.
+    /// Fails closed if the MMIO capability is missing, the hardware reports a lockout or a
+    /// statistical-test failure that does not clear on soft reset, or the FIFO stalls during warm-up.
     ///
     /// # Errors
     /// Returns [`RngError::Sys`] if MMIO reads/writes fail, [`RngError::HardwareFault`] if the
@@ -44,14 +48,17 @@ impl<T: RngTransport> Bcm2712Rng200<T> {
     /// stalls during warm-up.
     pub fn init(transport: T) -> Result<Self, RngError> {
         let status = transport.read32(REG_INT_STATUS)?;
-        if (status & INT_MASTER_FAIL_LOCKOUT) != 0 {
+        if (status & INT_FAULT_MASK) != 0 {
             // Attempt one soft reset of the RBG/RNG pipeline per Broadcom iproc-rng200 spec.
             transport.write32(REG_RBG_SOFT_RESET, SOFT_RESET_BIT)?;
             transport.write32(REG_SOFT_RESET, SOFT_RESET_BIT)?;
             transport.write32(REG_RBG_SOFT_RESET, 0)?;
             transport.write32(REG_SOFT_RESET, 0)?;
+            // The fault bits are write-one-to-clear; a fault that is still present sets
+            // them again.
+            transport.write32(REG_INT_STATUS, INT_FAULT_MASK)?;
             let post_status = transport.read32(REG_INT_STATUS)?;
-            if (post_status & INT_MASTER_FAIL_LOCKOUT) != 0 {
+            if (post_status & INT_FAULT_MASK) != 0 {
                 return Err(RngError::HardwareFault);
             }
         }
@@ -72,7 +79,7 @@ impl<T: RngTransport> Bcm2712Rng200<T> {
     fn next_u32(&self) -> Result<u32, RngError> {
         for _ in 0..MAX_POLL_ITERS {
             let status = self.transport.read32(REG_INT_STATUS)?;
-            if (status & INT_MASTER_FAIL_LOCKOUT) != 0 {
+            if (status & INT_FAULT_MASK) != 0 {
                 return Err(RngError::HardwareFault);
             }
             let count = self.transport.read32(REG_FIFO_COUNT)? & FIFO_COUNT_MASK;

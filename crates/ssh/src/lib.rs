@@ -46,9 +46,8 @@ pub const ALG_HOST_KEY: &str = "mldsa87@newos";
 pub const ALG_CIPHER: &str = "chacha20-poly1305@openssh.com";
 pub const ALG_COMP: &str = "none";
 
-/// FIPS 204 ML-DSA-87 domain contexts (must match `newos-key-vault`).
-pub const CTX_KEX: &[u8] = b"newos-ssh-kex-v1";
-pub const CTX_USERAUTH: &[u8] = b"newos-ssh-userauth-v1";
+/// FIPS 204 ML-DSA-87 domain contexts, shared with `newos-key-vault` through `newos-abi`.
+pub use newos_abi::key_ipc::{CTX_KEX, CTX_USERAUTH};
 
 #[cfg(test)]
 const CTX_KEX_LEN: u8 = 16;

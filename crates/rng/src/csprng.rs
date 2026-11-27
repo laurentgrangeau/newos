@@ -1,15 +1,19 @@
-//! NIST SP 800-90B Startup Health Tests + `SHAKE256` Conditioning + Fast-Key-Erasure
-//! **`ChaCha20`** CSPRNG.
+//! Seed-block sanity checks + `SHAKE256` conditioning + fast-key-erasure **`ChaCha20`** CSPRNG.
 //!
-//! - **Fail-closed health checks:** Repetition Count Test (RCT) and Adaptive Proportion Test (APT)
-//!   over every 64-byte hardware TRNG seed block reject stuck, constant, or all-zero sources.
+//! - **Fail-closed sanity checks:** every 64-byte hardware TRNG seed block is tested for
+//!   stuck, constant, all-zero, counting and periodic output, and a block identical to the
+//!   previous one is refused. The repetition and proportion tests are modelled on the
+//!   SP 800-90B continuous tests but use fixed cut-offs on 64-byte blocks: this is not a
+//!   validated SP 800-90B entropy source and makes no entropy-rate claim.
 //! - **Fast-key-erasure (backtracking resistance):** Every `fill_bytes` call derives
 //!   `next_key (32 B) || output` from the current `ChaCha20` key and immediately overwrites and
 //!   scrubs the prior key so a future memory compromise cannot recover past outputs.
 //! - **Periodic hardware reseeding:** Automatically mixes 64 fresh health-checked hardware TRNG
-//!   bytes via `SHAKE256(key || hw_entropy)` every 64 KiB of generated output.
+//!   bytes via `SHAKE256(key || hw_entropy)` every 64 KiB of generated output or every 1,024
+//!   requests, whichever comes first. The crate has no clock, so there is no time-based reseed.
 
 use crate::{EntropySource, RngError};
+use newos_crypto::chacha20_poly1305::chacha20_block;
 use newos_crypto::sha3::shake256;
 use zeroize::Zeroize;
 
@@ -19,7 +23,13 @@ pub const SEED_BLOCK_BYTES: usize = 64;
 /// Automatic hardware reseed interval in generated output bytes (64 KiB).
 pub const RESEED_INTERVAL_BYTES: usize = 65_536;
 
-/// NIST SP 800-90B startup health checks on a 64-byte raw hardware entropy sample.
+/// Automatic hardware reseed interval in `fill_bytes` requests.
+pub const RESEED_INTERVAL_REQUESTS: u32 = 1_024;
+
+/// Bytes kept of a seed block's fingerprint.
+const BLOCK_TAG_BYTES: usize = 16;
+
+/// SP 800-90B-style startup sanity checks on a 64-byte raw hardware entropy sample.
 ///
 /// - **Repetition Count Test (RCT):** rejects if `>= 6` identical consecutive bytes appear.
 /// - **Adaptive Proportion Test (APT):** rejects if any byte value appears `> 16` times in 64 bytes.
@@ -100,62 +110,16 @@ fn scrub(buf: &mut [u8]) {
     buf.zeroize();
 }
 
-#[inline]
-const fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(12);
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(7);
-}
-
-/// Constant-time RFC 8439 `ChaCha20` block function (ARX only, zero lookup tables).
-pub(crate) fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let mut state = [
-        0x6170_7865,
-        0x3320_646e,
-        0x7962_2d32,
-        0x6b20_6574,
-        u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
-        u32::from_le_bytes([key[4], key[5], key[6], key[7]]),
-        u32::from_le_bytes([key[8], key[9], key[10], key[11]]),
-        u32::from_le_bytes([key[12], key[13], key[14], key[15]]),
-        u32::from_le_bytes([key[16], key[17], key[18], key[19]]),
-        u32::from_le_bytes([key[20], key[21], key[22], key[23]]),
-        u32::from_le_bytes([key[24], key[25], key[26], key[27]]),
-        u32::from_le_bytes([key[28], key[29], key[30], key[31]]),
-        counter,
-        u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]),
-        u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]),
-        u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]),
-    ];
-
-    let mut initial = state;
-    for _ in 0..10 {
-        // Column rounds
-        quarter_round(&mut state, 0, 4, 8, 12);
-        quarter_round(&mut state, 1, 5, 9, 13);
-        quarter_round(&mut state, 2, 6, 10, 14);
-        quarter_round(&mut state, 3, 7, 11, 15);
-        // Diagonal rounds
-        quarter_round(&mut state, 0, 5, 10, 15);
-        quarter_round(&mut state, 1, 6, 11, 12);
-        quarter_round(&mut state, 2, 7, 8, 13);
-        quarter_round(&mut state, 3, 4, 9, 14);
-    }
-
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        let word = state[i].wrapping_add(initial[i]).to_le_bytes();
-        out[i * 4..i * 4 + 4].copy_from_slice(&word);
-    }
-    // Both hold the key words.
-    state.zeroize();
-    initial.zeroize();
-    out
+/// Short fingerprint of a raw seed block, kept to notice a source that repeats itself.
+fn block_tag(raw: &[u8; SEED_BLOCK_BYTES]) -> [u8; BLOCK_TAG_BYTES] {
+    const LABEL: &[u8; 16] = b"newos-rng-tag-v1";
+    let mut input = [0u8; 16 + SEED_BLOCK_BYTES];
+    input[..16].copy_from_slice(LABEL);
+    input[16..].copy_from_slice(raw);
+    let mut tag = [0u8; BLOCK_TAG_BYTES];
+    shake256(&input, &mut tag);
+    scrub(&mut input);
+    tag
 }
 
 /// Health-checked, `SHAKE256`-conditioned, fast-key-erasure **`ChaCha20`** CSPRNG.
@@ -163,6 +127,8 @@ pub struct ConditionedCsprng<E: EntropySource> {
     source: E,
     key: [u8; 32],
     bytes_since_reseed: usize,
+    requests_since_reseed: u32,
+    last_block_tag: [u8; BLOCK_TAG_BYTES],
 }
 
 impl<E: EntropySource> core::fmt::Debug for ConditionedCsprng<E> {
@@ -184,34 +150,53 @@ impl<E: EntropySource> ConditionedCsprng<E> {
     /// Seed a new CSPRNG from 512 bits of health-checked hardware TRNG entropy + optional
     /// domain-separated personalization (e.g., `CNTVCT_EL0` timestamp bytes).
     ///
-    /// Fails closed if the hardware source fails NIST SP 800-90B startup health checks.
+    /// Fails closed if the hardware source fails SP 800-90B-style startup sanity checks.
     ///
     /// # Errors
     /// Returns [`RngError`] if the entropy source fails or the startup health check fails.
     pub fn new(mut source: E, personalization: &[u8]) -> Result<Self, RngError> {
-        let mut raw = [0u8; SEED_BLOCK_BYTES];
-        source.fill_entropy(&mut raw)?;
-        let health = verify_entropy_health(&raw);
-        if let Err(e) = health {
-            scrub(&mut raw);
+        // Two blocks are drawn at start-up so a source that replays one block is refused
+        // before any key is derived from it. Both are mixed into the first key.
+        let mut first = [0u8; SEED_BLOCK_BYTES];
+        let mut second = [0u8; SEED_BLOCK_BYTES];
+        let checked = source
+            .fill_entropy(&mut first)
+            .and_then(|()| source.fill_entropy(&mut second))
+            .and_then(|()| verify_entropy_health(&first))
+            .and_then(|()| verify_entropy_health(&second))
+            .and_then(|()| {
+                if first == second {
+                    Err(RngError::HealthCheckFailed)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(e) = checked {
+            scrub(&mut first);
+            scrub(&mut second);
             return Err(e);
         }
+        let last_block_tag = block_tag(&second);
 
-        let mut seed_input = [0u8; SEED_BLOCK_BYTES + 32];
-        seed_input[..SEED_BLOCK_BYTES].copy_from_slice(&raw);
+        let mut seed_input = [0u8; 2 * SEED_BLOCK_BYTES + 32];
+        seed_input[..SEED_BLOCK_BYTES].copy_from_slice(&first);
+        seed_input[SEED_BLOCK_BYTES..2 * SEED_BLOCK_BYTES].copy_from_slice(&second);
         let p_len = personalization.len().min(32);
-        seed_input[SEED_BLOCK_BYTES..SEED_BLOCK_BYTES + p_len]
+        seed_input[2 * SEED_BLOCK_BYTES..2 * SEED_BLOCK_BYTES + p_len]
             .copy_from_slice(&personalization[..p_len]);
-        scrub(&mut raw);
+        scrub(&mut first);
+        scrub(&mut second);
 
         let mut key = [0u8; 32];
-        shake256(&seed_input[..SEED_BLOCK_BYTES + p_len], &mut key);
+        shake256(&seed_input[..2 * SEED_BLOCK_BYTES + p_len], &mut key);
         scrub(&mut seed_input);
 
         Ok(Self {
             source,
             key,
             bytes_since_reseed: 0,
+            requests_since_reseed: 0,
+            last_block_tag,
         })
     }
 
@@ -226,6 +211,13 @@ impl<E: EntropySource> ConditionedCsprng<E> {
             scrub(&mut raw);
             return Err(e);
         }
+        // A source that hands back the block it gave last time has stopped producing entropy.
+        let tag = block_tag(&raw);
+        if tag == self.last_block_tag {
+            scrub(&mut raw);
+            return Err(RngError::HealthCheckFailed);
+        }
+        self.last_block_tag = tag;
 
         let mut material = [0u8; 32 + SEED_BLOCK_BYTES];
         material[..32].copy_from_slice(&self.key);
@@ -240,6 +232,7 @@ impl<E: EntropySource> ConditionedCsprng<E> {
         self.key = new_key;
         scrub(&mut new_key);
         self.bytes_since_reseed = 0;
+        self.requests_since_reseed = 0;
         Ok(())
     }
 
@@ -255,7 +248,9 @@ impl<E: EntropySource> ConditionedCsprng<E> {
         if dst.is_empty() {
             return Ok(());
         }
-        if self.bytes_since_reseed.saturating_add(dst.len()) >= RESEED_INTERVAL_BYTES {
+        if self.bytes_since_reseed.saturating_add(dst.len()) >= RESEED_INTERVAL_BYTES
+            || self.requests_since_reseed >= RESEED_INTERVAL_REQUESTS
+        {
             self.reseed()?;
         }
 
@@ -284,6 +279,7 @@ impl<E: EntropySource> ConditionedCsprng<E> {
         scrub(&mut next_key);
 
         self.bytes_since_reseed = self.bytes_since_reseed.saturating_add(dst.len());
+        self.requests_since_reseed = self.requests_since_reseed.saturating_add(1);
         Ok(())
     }
 
@@ -426,6 +422,83 @@ mod tests {
         for _ in 0..65 {
             rng.fill_bytes(&mut big).expect("fill big");
         }
+    }
+
+    /// Healthy-looking source that can be told to hand out its previous block again.
+    struct ReplayingEntropy {
+        inner: SplitMixEntropy,
+        last: [u8; SEED_BLOCK_BYTES],
+        replay: bool,
+        calls: usize,
+    }
+
+    impl ReplayingEntropy {
+        fn new(seed: u64) -> Self {
+            Self {
+                inner: SplitMixEntropy(seed),
+                last: [0u8; SEED_BLOCK_BYTES],
+                replay: false,
+                calls: 0,
+            }
+        }
+    }
+
+    impl EntropySource for ReplayingEntropy {
+        fn fill_entropy(&mut self, dst: &mut [u8]) -> Result<(), RngError> {
+            self.calls += 1;
+            if self.replay {
+                dst.copy_from_slice(&self.last[..dst.len()]);
+            } else {
+                self.inner.fill_entropy(dst)?;
+                self.last[..dst.len()].copy_from_slice(dst);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_source_that_repeats_a_seed_block_is_refused() {
+        // At start-up: the same healthy-looking block twice.
+        let mut stuck = ReplayingEntropy::new(0x5EED);
+        stuck.inner.fill_entropy(&mut stuck.last).expect("prime");
+        assert_eq!(verify_entropy_health(&stuck.last), Ok(()));
+        stuck.replay = true;
+        assert_eq!(
+            ConditionedCsprng::new(stuck, b"replay").err(),
+            Some(RngError::HealthCheckFailed)
+        );
+
+        // At a reseed: the block the generator was last seeded with.
+        let mut rng = ConditionedCsprng::new(ReplayingEntropy::new(0xF00D), b"replay")
+            .expect("two distinct start-up blocks");
+        rng.reseed().expect("a fresh block is accepted");
+        let key = rng.debug_key_snapshot();
+        rng.source.replay = true;
+        assert_eq!(rng.reseed(), Err(RngError::HealthCheckFailed));
+        assert_eq!(
+            rng.debug_key_snapshot(),
+            key,
+            "a refused block must not change the key"
+        );
+    }
+
+    #[test]
+    fn the_generator_reseeds_after_a_fixed_number_of_requests() {
+        let mut rng = ConditionedCsprng::new(ReplayingEntropy::new(0xC0FFEE), b"requests")
+            .expect("seed csprng");
+        assert_eq!(rng.source.calls, 2, "two blocks at start-up");
+        let mut byte = [0u8; 1];
+        for _ in 0..RESEED_INTERVAL_REQUESTS {
+            rng.fill_bytes(&mut byte).expect("fill");
+        }
+        assert_eq!(rng.source.calls, 2, "no reseed within the interval");
+        rng.fill_bytes(&mut byte).expect("fill");
+        assert_eq!(
+            rng.source.calls, 3,
+            "one reseed once the interval is used up"
+        );
+        rng.fill_bytes(&mut byte).expect("fill");
+        assert_eq!(rng.source.calls, 3, "the request counter starts again");
     }
 
     #[test]

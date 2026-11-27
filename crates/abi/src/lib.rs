@@ -1768,6 +1768,10 @@ pub mod key_ipc {
     pub const MLDSA87_PK_BYTES: usize = 2592;
     /// ML-DSA-87 (NIST FIPS 204) signature size in bytes.
     pub const MLDSA87_SIG_BYTES: usize = 4627;
+    /// FIPS 204 context string for host signatures over the key-exchange hash.
+    pub const CTX_KEX: &[u8] = b"newos-ssh-kex-v1";
+    /// FIPS 204 context string for client public-key authentication signatures.
+    pub const CTX_USERAUTH: &[u8] = b"newos-ssh-userauth-v1";
     /// Maximum random bytes `newos-ssh-pd` may request per KEX window (`<= 256 B` cap with margin).
     pub const MAX_RANDOM_BYTES_PER_WINDOW: usize = 256;
     /// Maximum chunk payload bytes carried in a single 64-bit IPC register word.

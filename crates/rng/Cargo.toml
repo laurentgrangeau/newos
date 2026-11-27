@@ -13,7 +13,7 @@ csprng = ["dep:newos-crypto", "dep:zeroize"]
 
 [dependencies]
 newos-abi = { workspace = true, default-features = false }
-newos-crypto = { workspace = true, default-features = false, features = ["sha3"], optional = true }
+newos-crypto = { workspace = true, default-features = false, features = ["sha3", "chacha20-poly1305"], optional = true }
 zeroize = { version = "1", default-features = false, optional = true }
 
 [lints]

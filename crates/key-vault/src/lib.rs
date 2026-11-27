@@ -25,10 +25,8 @@ use newos_rng::{ConditionedCsprng, EntropySource, RngError};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-/// FIPS 204 context string for host KEX exchange-hash signatures.
-pub const CTX_KEX: &[u8] = b"newos-ssh-kex-v1";
-/// FIPS 204 context string for client public-key userauth signatures.
-pub const CTX_USERAUTH: &[u8] = b"newos-ssh-userauth-v1";
+/// FIPS 204 context strings, shared with the protocol engine through `newos-abi`.
+pub use newos_abi::key_ipc::{CTX_KEX, CTX_USERAUTH};
 
 const CTX_KEX_LEN: u8 = 16;
 const _: () = assert!(CTX_KEX.len() == CTX_KEX_LEN as usize);
@@ -154,7 +152,7 @@ impl<E: EntropySource> Drop for KeyVault<E> {
 }
 
 impl<E: EntropySource> KeyVault<E> {
-    /// Initialize the vault from a hardware [`EntropySource`], fail-closed if NIST SP 800-90B
+    /// Initialize the vault from a hardware [`EntropySource`], fail-closed if SP 800-90B-style
     /// health checks fail, and generate an ephemeral ML-DSA-87 host keypair.
     ///
     /// # Errors

@@ -29,7 +29,10 @@ const fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: u
 }
 
 /// RFC 8439 `ChaCha20` 64-byte block function with 32-bit counter and 96-bit nonce.
-fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+///
+/// The working state is wiped before returning. Also used by the `newos-rng` generator.
+#[must_use]
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let mut state = [
         0x6170_7865,
         0x3320_646e,

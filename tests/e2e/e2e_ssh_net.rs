@@ -148,7 +148,7 @@ fn run_e2e_full_pq_ssh() {
     client_public_key.copy_from_slice(client_signing_key.verifying_key().encode().as_slice());
     let authorized: &'static [[u8; MLDSA87_PK_BYTES]] = Box::leak(Box::new([client_public_key]));
 
-    // 2. Initialize real KeyVault backed by NIST SP 800-90B conditioned CSPRNG
+    // 2. Initialize real KeyVault backed by SP 800-90B-style conditioned CSPRNG
     let vault = KeyVault::new(SplitMixHwTrng(0xDEAD_BEEF_1234), b"e2e-ssh-net", authorized)
         .expect("KeyVault init");
     let expected_fp = sha3_512(vault.host_public_key());

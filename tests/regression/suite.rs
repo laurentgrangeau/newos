@@ -43,7 +43,7 @@ fn regression_h3_n6_m12_key_vault_rate_limit_and_replay_freshness() {
     assert_ne!(replay.nonce, first.nonce);
 }
 
-/// Regression N12: Linear counter TRNG fault (0,1,2,...) must fail NIST SP 800-90B health checks.
+/// Regression N12: Linear counter TRNG fault (0,1,2,...) must fail SP 800-90B-style health checks.
 #[test]
 fn regression_n12_linear_counter_trng_rejected() {
     let mut counter = [0u8; 64];
