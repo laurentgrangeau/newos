@@ -134,6 +134,8 @@ const DW_IC_CMD_READ: u32 = 1 << 8;
 const DW_IC_CMD_STOP: u32 = 1 << 9;
 const DW_IC_INTR_TX_ABRT: u32 = 1 << 6;
 const DW_IC_STATUS_TFNF: u32 = 1 << 1;
+const DW_IC_STATUS_TFE: u32 = 1 << 2;
+const DW_IC_STATUS_MST_ACTIVITY: u32 = 1 << 5;
 const DW_IC_STATUS_RFNE: u32 = 1 << 3;
 
 /// I2C bus speed mode for RP1 `DesignWare` I2C.
@@ -202,6 +204,8 @@ impl<T: MmioTransport> Rp1I2c<T> {
         self.transport
             .write32(self.base_off + DW_IC_TAR, u32::from(addr))?;
         self.transport.write32(self.base_off + DW_IC_ENABLE, 1)?;
+        // Forget an abort left over from an earlier transfer.
+        let _ = self.transport.read32(self.base_off + DW_IC_CLR_TX_ABRT)?;
 
         let last = data.len() - 1;
         for (i, &b) in data.iter().enumerate() {
@@ -220,13 +224,24 @@ impl<T: MmioTransport> Rp1I2c<T> {
             self.transport
                 .write32(self.base_off + DW_IC_DATA_CMD, u32::from(b) | stop)?;
         }
-        // Check DW_IC_RAW_INTR_STAT (0x34) for TX_ABRT (bit 6) so a NACKed/missing target
-        // is reported as an error instead of silent success (`P12`).
-        if (self.transport.read32(self.base_off + DW_IC_RAW_INTR_STAT)? & DW_IC_INTR_TX_ABRT) != 0 {
-            let _ = self.transport.read32(self.base_off + DW_IC_CLR_TX_ABRT);
-            return Err(SysError::InvalidArgument);
+        // The bytes are only queued at this point. A missing or NACKing target is reported
+        // (`TX_ABRT`) while they go out on the bus, so wait for the transfer to finish, or
+        // abort, before deciding whether it worked.
+        for _ in 0..100_000u32 {
+            let aborted = (self.transport.read32(self.base_off + DW_IC_RAW_INTR_STAT)?
+                & DW_IC_INTR_TX_ABRT)
+                != 0;
+            if aborted {
+                let _ = self.transport.read32(self.base_off + DW_IC_CLR_TX_ABRT);
+                return Err(SysError::InvalidArgument);
+            }
+            let status = self.transport.read32(self.base_off + DW_IC_STATUS)?;
+            if (status & DW_IC_STATUS_TFE) != 0 && (status & DW_IC_STATUS_MST_ACTIVITY) == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
         }
-        Ok(())
+        Err(SysError::WouldBlock)
     }
 
     /// Read `dst.len()` bytes from 7-bit I2C target address `addr` (`0x00..=0x7F`).
@@ -514,7 +529,9 @@ mod tests {
             match offset {
                 o if o == OFF_UART0 + PL011_FR => Ok(0),
                 o if o == OFF_UART0 + PL011_DR => Ok(u32::from(*self.rx_byte.borrow())),
-                o if o == OFF_I2C0 + DW_IC_STATUS => Ok(DW_IC_STATUS_TFNF | DW_IC_STATUS_RFNE),
+                o if o == OFF_I2C0 + DW_IC_STATUS => {
+                    Ok(DW_IC_STATUS_TFNF | DW_IC_STATUS_TFE | DW_IC_STATUS_RFNE)
+                }
                 o if o == OFF_I2C0 + DW_IC_DATA_CMD => Ok(u32::from(*self.rx_byte.borrow())),
                 o if o == OFF_SPI0 + DW_SPI_SR => Ok(DW_SPI_SR_TFNF | DW_SPI_SR_RFNE),
                 o if o == OFF_SPI0 + DW_SPI_DR => Ok(u32::from(*self.rx_byte.borrow())),
@@ -531,6 +548,54 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// I2C controller whose target never acknowledges: the transmit FIFO accepts the bytes,
+    /// the bus stays busy for a few polls, then the controller reports an abort.
+    struct NackingI2c {
+        status_reads: RefCell<u32>,
+        abort_cleared: RefCell<bool>,
+    }
+
+    impl MmioTransport for &NackingI2c {
+        fn read32(&self, offset: u64) -> Result<u32, SysError> {
+            match offset {
+                o if o == OFF_I2C0 + DW_IC_STATUS => {
+                    *self.status_reads.borrow_mut() += 1;
+                    Ok(DW_IC_STATUS_TFNF | DW_IC_STATUS_MST_ACTIVITY)
+                }
+                o if o == OFF_I2C0 + DW_IC_RAW_INTR_STAT => {
+                    // The abort shows up only after the transfer has been on the bus a while.
+                    Ok(if *self.status_reads.borrow() >= 4 {
+                        DW_IC_INTR_TX_ABRT
+                    } else {
+                        0
+                    })
+                }
+                o if o == OFF_I2C0 + DW_IC_CLR_TX_ABRT => {
+                    if *self.status_reads.borrow() >= 4 {
+                        *self.abort_cleared.borrow_mut() = true;
+                    }
+                    Ok(0)
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn write32(&self, _offset: u64, _val: u32) -> Result<(), SysError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_i2c_write_reports_a_nack_that_arrives_after_the_bytes_were_queued() {
+        let bus = NackingI2c {
+            status_reads: RefCell::new(0),
+            abort_cleared: RefCell::new(false),
+        };
+        let i2c = Rp1I2c::new(&bus, OFF_I2C0);
+        assert_eq!(i2c.write(0x50, &[0xAA]), Err(SysError::InvalidArgument));
+        assert!(*bus.abort_cleared.borrow(), "the abort is acknowledged");
     }
 
     #[test]

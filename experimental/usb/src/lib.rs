@@ -48,6 +48,9 @@ const PORTSC_SPEED_SHIFT: u32 = 10;
 const PORTSC_SPEED_MASK: u32 = 0xF;
 
 const TRB_TYPE_ENABLE_SLOT: u32 = 9 << 10;
+const TRB_TYPE_LINK: u32 = 6 << 10;
+/// Toggle Cycle flag of a Link TRB: the controller flips the cycle bit it expects.
+const TRB_LINK_TOGGLE_CYCLE: u32 = 1 << 1;
 const MAX_POLL: u32 = 100_000;
 const RING_TRBS_U32: u32 = 16;
 const RING_TRBS: usize = RING_TRBS_U32 as usize;
@@ -367,9 +370,25 @@ impl<'a, T: XhciTransport> Rp1Xhci<'a, T> {
             .store(TRB_TYPE_ENABLE_SLOT | cycle_bit, Ordering::Release);
         fence(Ordering::SeqCst);
         self.transport.dma_clean(trb)?;
-        self.cmd_enqueue = (idx + 1) % (RING_TRBS - 1);
-        if self.cmd_enqueue == 0 {
+        if idx + 1 == RING_TRBS - 1 {
+            // The last slot holds a Link TRB: it sends the controller back to the start of
+            // the ring and tells it to flip the cycle bit it expects. Without it the
+            // controller runs off the end of the ring.
+            let link = &self.dma.cmd_ring.0[RING_TRBS - 1];
+            let (ring_lo, ring_hi) = split_u64(self.transport.virt_to_phys(&self.dma.cmd_ring)?);
+            link.param_lo.store(ring_lo, Ordering::Relaxed);
+            link.param_hi.store(ring_hi, Ordering::Relaxed);
+            link.status.store(0, Ordering::Relaxed);
+            link.control.store(
+                TRB_TYPE_LINK | TRB_LINK_TOGGLE_CYCLE | cycle_bit,
+                Ordering::Release,
+            );
+            fence(Ordering::SeqCst);
+            self.transport.dma_clean(link)?;
+            self.cmd_enqueue = 0;
             self.cmd_cycle = !self.cmd_cycle;
+        } else {
+            self.cmd_enqueue = idx + 1;
         }
         self.transport.write32(self.dboff, 0)
     }
@@ -586,6 +605,24 @@ mod tests {
         assert_eq!(*mock.doorbell_rings.borrow(), RING_TRBS_U32);
         // First wrapped TRB (index 0) should now have cycle bit 0
         assert_eq!(dma.cmd_ring.0[0].control.load(Ordering::Acquire) & 1, 0);
+        // The last slot is a Link TRB back to the start of the ring, written with the cycle
+        // bit of the first pass and the toggle flag, so the controller follows the wrap.
+        let link = &dma.cmd_ring.0[RING_TRBS - 1];
+        let link_control = link.control.load(Ordering::Acquire);
+        assert_eq!(link_control & (0x3F << 10), TRB_TYPE_LINK);
+        assert_ne!(link_control & TRB_LINK_TOGGLE_CYCLE, 0);
+        assert_eq!(link_control & 1, 1);
+        let ring_addr = core::ptr::from_ref(&dma.cmd_ring) as usize as u64;
+        let (ring_lo, ring_hi) = split_u64(ring_addr);
+        assert_eq!(link.param_lo.load(Ordering::Acquire), ring_lo);
+        assert_eq!(link.param_hi.load(Ordering::Acquire), ring_hi);
+        // Commands only ever occupy the slots before the Link TRB.
+        for trb in &dma.cmd_ring.0[..RING_TRBS - 1] {
+            assert_eq!(
+                trb.control.load(Ordering::Acquire) & (0x3F << 10),
+                TRB_TYPE_ENABLE_SLOT
+            );
+        }
 
         // UsbSpeed::from_portsc covers all 6 variants
         assert_eq!(UsbSpeed::from_portsc(1 << 10), UsbSpeed::FullSpeed);

@@ -14,12 +14,12 @@ members = [
     "crates/net",
     "crates/rng",
     "crates/wdt",
-    "crates/gpio",
-    "crates/board",
-    "crates/storage",
-    "crates/usb",
-    "crates/gpu",
-    "crates/ai",
+    "experimental/gpio",
+    "experimental/board",
+    "experimental/storage",
+    "experimental/usb",
+    "experimental/gpu",
+    "experimental/ai",
     "crates/net-pd",
     "crates/key-vault",
     "crates/key-pd",
@@ -41,12 +41,12 @@ default-members = [
     "crates/net",
     "crates/rng",
     "crates/wdt",
-    "crates/gpio",
-    "crates/board",
-    "crates/storage",
-    "crates/usb",
-    "crates/gpu",
-    "crates/ai",
+    "experimental/gpio",
+    "experimental/board",
+    "experimental/storage",
+    "experimental/usb",
+    "experimental/gpu",
+    "experimental/ai",
     "crates/key-vault",
     "crates/ssh",
     "crates/ssh-client",
@@ -69,7 +69,7 @@ newos-net = { path = "crates/net" }
 newos-rng = { path = "crates/rng" }
 newos-shell-core = { path = "crates/shell-core" }
 newos-ssh-proto = { path = "crates/ssh" }
-newos-storage = { path = "crates/storage" }
+newos-storage = { path = "experimental/storage" }
 newos-user-rt = { path = "crates/user-rt" }
 newos-wdt = { path = "crates/wdt" }
 
