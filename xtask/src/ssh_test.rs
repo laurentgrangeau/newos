@@ -23,6 +23,9 @@ const SYS_LINE_PREFIX: &str = "NewOS ";
 /// Commands sent in each authorized session.
 const SHELL_INPUT: &str = "sys\nhelp\n";
 
+/// What the client prints when the server's key is not the pinned one.
+const HOST_KEY_MISMATCH: &str = "HOST KEY FINGERPRINT MISMATCH";
+
 /// Commands sent back to back in the long-session scenario.
 const BURST_COMMANDS: usize = 30;
 
@@ -266,7 +269,7 @@ fn refused_session(
     port: u16,
     work: &Path,
     tag: &str,
-) -> Result<(), XtaskError> {
+) -> Result<ClientRun, XtaskError> {
     let run = run_client(client, key, fingerprint, port, SHELL_INPUT, work, tag)?;
     if run.exited_ok || run.stdout.contains(HELP_FIRST_LINE) || run.stdout.contains(SYS_LINE_PREFIX)
     {
@@ -274,7 +277,16 @@ fn refused_session(
             "ssh-test ({tag}): a login that must be refused was accepted"
         )));
     }
-    Ok(())
+    Ok(run)
+}
+
+/// A well-formed fingerprint that differs from `fingerprint` in its first encoded character.
+fn different_fingerprint(fingerprint: &str) -> String {
+    let body_start = fingerprint.find(':').map_or(0, |i| i + 1);
+    let (head, body) = fingerprint.split_at(body_start);
+    let mut rest = body.chars();
+    let swapped = if rest.next() == Some('A') { 'B' } else { 'A' };
+    format!("{head}{swapped}{}", rest.as_str())
 }
 
 /// Boot the guest with `qemu` and run the login scenarios against `port`.
@@ -323,8 +335,8 @@ pub fn run(
     println!("[ssh-test] unauthorized key refused: OK");
 
     // 3. The right key against the wrong pinned host fingerprint is refused by the client.
-    let wrong_fingerprint = format!("{fingerprint}x");
-    refused_session(
+    let wrong_fingerprint = different_fingerprint(&fingerprint);
+    let wrong_host = refused_session(
         client,
         &keys.authorized,
         &wrong_fingerprint,
@@ -332,6 +344,12 @@ pub fn run(
         work,
         "wrong-host-key",
     )?;
+    if !wrong_host.stderr.contains(HOST_KEY_MISMATCH) {
+        return Err(XtaskError::Qemu(format!(
+            "ssh-test (wrong-host-key): the client stopped, but not on the host key: {}",
+            wrong_host.stderr.trim()
+        )));
+    }
     println!("[ssh-test] wrong host fingerprint refused: OK");
 
     // 4. After those failed sessions, a fresh authorized session still works and its output
@@ -377,9 +395,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_different_fingerprint_keeps_the_shape_and_changes_one_character() {
+        assert_eq!(different_fingerprint("SHA3-512:Qbcd"), "SHA3-512:Abcd");
+        assert_eq!(different_fingerprint("SHA3-512:Abcd"), "SHA3-512:Bbcd");
+        assert_eq!(different_fingerprint("Abcd"), "Bbcd");
+    }
+
+    #[test]
     fn fingerprint_is_parsed_from_the_key_pd_online_line() {
         let serial = "[    1.0] [ssh-pd] online (x)\n\
-            [    1.6] newos λ [    1.6] [key-pd] online (virtio-rng-v2, hostkey=ssh-mldsa87, authorized_keys=1, SHA3-512:AbC+/9==)\n\
+            [    1.6] newos λ [    1.6] [key-pd] online (virtio-rng-v2, hostkey=mldsa87@newos, authorized_keys=1, SHA3-512:AbC+/9==)\n\
             [    1.7] newos λ \n";
         assert_eq!(parse_host_fingerprint(serial), Some("SHA3-512:AbC+/9=="));
     }

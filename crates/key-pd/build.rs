@@ -79,9 +79,11 @@ fn decode_hex_key(line: &str) -> Result<Option<[u8; MLDSA87_PK_BYTES]>, BuildErr
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
-    // Accept optional `"ssh-mldsa87 "` prefix followed by 5184 hex chars (and optional comment).
+    // Accept an optional key-type prefix (the current name, or the one used before the
+    // rename) followed by 5184 hex chars and an optional comment.
     let Some(hex_token) = trimmed
-        .strip_prefix("ssh-mldsa87 ")
+        .strip_prefix("mldsa87@newos ")
+        .or_else(|| trimmed.strip_prefix("ssh-mldsa87 "))
         .unwrap_or(trimmed)
         .split_whitespace()
         .next()

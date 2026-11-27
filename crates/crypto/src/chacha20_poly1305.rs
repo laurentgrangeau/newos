@@ -102,22 +102,17 @@ pub(crate) fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; TAG_LEN] {
     let t3 = u32::from_le_bytes([r_bytes[12], r_bytes[13], r_bytes[14], r_bytes[15]]);
     r_bytes.zeroize();
 
-    let r0 = u64::from(t0 & 0x03ff_ffff);
-    let r1 = u64::from(((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff);
-    let r2 = u64::from(((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff);
-    let r3 = u64::from(((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff);
-    let r4 = u64::from(t3 >> 8);
-
-    let s1 = r1 * 5;
-    let s2 = r2 * 5;
-    let s3 = r3 * 5;
-    let s4 = r4 * 5;
-
-    let mut h0 = 0u64;
-    let mut h1 = 0u64;
-    let mut h2 = 0u64;
-    let mut h3 = 0u64;
-    let mut h4 = 0u64;
+    // The key limbs and the accumulator live in arrays so they can be wiped before returning.
+    let mut r = [
+        u64::from(t0 & 0x03ff_ffff),
+        u64::from(((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff),
+        u64::from(((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff),
+        u64::from(((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff),
+        u64::from(t3 >> 8),
+    ];
+    // `s[i] = 5 * r[i]`; `s[0]` is unused.
+    let mut s = [0, r[1] * 5, r[2] * 5, r[3] * 5, r[4] * 5];
+    let mut h = [0u64; 5];
 
     let mut offset = 0;
     while offset < msg.len() {
@@ -132,39 +127,43 @@ pub(crate) fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; TAG_LEN] {
         let b2 = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
         let b3 = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
 
-        h0 += u64::from(b0 & 0x03ff_ffff);
-        h1 += u64::from(((b0 >> 26) | (b1 << 6)) & 0x03ff_ffff);
-        h2 += u64::from(((b1 >> 20) | (b2 << 12)) & 0x03ff_ffff);
-        h3 += u64::from(((b2 >> 14) | (b3 << 18)) & 0x03ff_ffff);
-        h4 += u64::from((b3 >> 8) | (u32::from(block[16]) << 24));
+        h[0] += u64::from(b0 & 0x03ff_ffff);
+        h[1] += u64::from(((b0 >> 26) | (b1 << 6)) & 0x03ff_ffff);
+        h[2] += u64::from(((b1 >> 20) | (b2 << 12)) & 0x03ff_ffff);
+        h[3] += u64::from(((b2 >> 14) | (b3 << 18)) & 0x03ff_ffff);
+        h[4] += u64::from((b3 >> 8) | (u32::from(block[16]) << 24));
 
-        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        let d0 = h[0] * r[0] + h[1] * s[4] + h[2] * s[3] + h[3] * s[2] + h[4] * s[1];
+        let d1 = h[0] * r[1] + h[1] * r[0] + h[2] * s[4] + h[3] * s[3] + h[4] * s[2];
+        let d2 = h[0] * r[2] + h[1] * r[1] + h[2] * r[0] + h[3] * s[4] + h[4] * s[3];
+        let d3 = h[0] * r[3] + h[1] * r[2] + h[2] * r[1] + h[3] * r[0] + h[4] * s[4];
+        let d4 = h[0] * r[4] + h[1] * r[3] + h[2] * r[2] + h[3] * r[1] + h[4] * r[0];
 
         let mut c = d0 >> 26;
-        h0 = d0 & 0x03ff_ffff;
+        h[0] = d0 & 0x03ff_ffff;
         let d1 = d1 + c;
         c = d1 >> 26;
-        h1 = d1 & 0x03ff_ffff;
+        h[1] = d1 & 0x03ff_ffff;
         let d2 = d2 + c;
         c = d2 >> 26;
-        h2 = d2 & 0x03ff_ffff;
+        h[2] = d2 & 0x03ff_ffff;
         let d3 = d3 + c;
         c = d3 >> 26;
-        h3 = d3 & 0x03ff_ffff;
+        h[3] = d3 & 0x03ff_ffff;
         let d4 = d4 + c;
         c = d4 >> 26;
-        h4 = d4 & 0x03ff_ffff;
-        h0 += c * 5;
-        c = h0 >> 26;
-        h0 &= 0x03ff_ffff;
-        h1 += c;
+        h[4] = d4 & 0x03ff_ffff;
+        h[0] += c * 5;
+        c = h[0] >> 26;
+        h[0] &= 0x03ff_ffff;
+        h[1] += c;
     }
 
-    poly1305_finalize([h0, h1, h2, h3, h4], otk)
+    let tag = poly1305_finalize(h, otk);
+    r.zeroize();
+    s.zeroize();
+    h.zeroize();
+    tag
 }
 
 #[inline]

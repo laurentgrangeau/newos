@@ -382,7 +382,7 @@ fn main() -> ! {
     let mut out = IpcLogConsole::<256>::new(CapId::BOOTSTRAP_LOG_EP);
     let _ = writeln!(
         out,
-        "[ssh-pd] online (mlkem1024-sha3-512 + ssh-mldsa87 + chacha20-poly1305)"
+        "[ssh-pd] online (mlkem1024-sha3-512@newos + mldsa87@newos + chacha20-poly1305)"
     );
     out.flush();
 

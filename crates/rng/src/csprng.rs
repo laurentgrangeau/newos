@@ -11,6 +11,7 @@
 
 use crate::{EntropySource, RngError};
 use newos_crypto::sha3::shake256;
+use zeroize::Zeroize;
 
 /// Hardware TRNG seed block size in bytes (512 bits).
 pub const SEED_BLOCK_BYTES: usize = 64;
@@ -95,8 +96,8 @@ pub fn verify_entropy_health(sample: &[u8; SEED_BLOCK_BYTES]) -> Result<(), RngE
 
 #[inline]
 fn scrub(buf: &mut [u8]) {
-    buf.fill(0);
-    core::hint::black_box(buf);
+    // Volatile writes: the compiler may not drop them as dead stores.
+    buf.zeroize();
 }
 
 #[inline]
@@ -132,7 +133,7 @@ pub(crate) fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> 
         u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]),
     ];
 
-    let initial = state;
+    let mut initial = state;
     for _ in 0..10 {
         // Column rounds
         quarter_round(&mut state, 0, 4, 8, 12);
@@ -151,6 +152,9 @@ pub(crate) fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> 
         let word = state[i].wrapping_add(initial[i]).to_le_bytes();
         out[i * 4..i * 4 + 4].copy_from_slice(&word);
     }
+    // Both hold the key words.
+    state.zeroize();
+    initial.zeroize();
     out
 }
 

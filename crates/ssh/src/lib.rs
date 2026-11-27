@@ -1,10 +1,14 @@
 #![no_std]
 
-//! `SSHv2` protocol engine (`newos-ssh-proto`).
+//! SSH-framed protocol engine (`newos-ssh-proto`).
+//!
+//! It uses the SSH binary packet format and message numbers with private algorithm names
+//! (`…@newos`). It offers no standard algorithm and does not interoperate with any `SSHv2`
+//! implementation.
 //!
 //! Enforces a single NIST Level 5 post-quantum cryptographic suite:
-//! - **KEX:** `mlkem1024-sha3-512` (NIST FIPS 203 **ML-KEM-1024** + `SHA3-512`)
-//! - **Host & User Auth:** `ssh-mldsa87` (NIST FIPS 204 **ML-DSA-87**, hedged, domain-separated)
+//! - **KEX:** `mlkem1024-sha3-512@newos` (NIST FIPS 203 **ML-KEM-1024** + `SHA3-512`)
+//! - **Host & User Auth:** `mldsa87@newos` (NIST FIPS 204 **ML-DSA-87**, hedged, domain-separated)
 //! - **AEAD:** `chacha20-poly1305@openssh.com` (256-bit `ChaCha20` + Poly1305, encrypted length)
 //! - **KDF:** FIPS 202 `SHAKE256`
 //! - **Transport Hardening:** `kex-strict` (Terrapin CVE-2023-48795 mitigation)
@@ -33,10 +37,10 @@ pub const SSH_BANNER: &[u8] = b"SSH-2.0-NewOS_PQ_0.1\r\n";
 pub const SSH_BANNER_NO_CRLF: &[u8] = b"SSH-2.0-NewOS_PQ_0.1";
 
 /// Algorithm identifiers for the supported suite.
-pub const ALG_KEX: &str = "mlkem1024-sha3-512";
+pub const ALG_KEX: &str = "mlkem1024-sha3-512@newos";
 pub const ALG_KEX_STRICT_S: &str = "kex-strict-s-v00@openssh.com";
 pub const ALG_KEX_STRICT_C: &str = "kex-strict-c-v00@openssh.com";
-pub const ALG_HOST_KEY: &str = "ssh-mldsa87";
+pub const ALG_HOST_KEY: &str = "mldsa87@newos";
 pub const ALG_CIPHER: &str = "chacha20-poly1305@openssh.com";
 pub const ALG_COMP: &str = "none";
 
@@ -96,6 +100,7 @@ pub enum SshError {
     DisallowedRequest,
     VaultError,
     Disconnected,
+    HostKeyMismatch,
 }
 
 impl core::fmt::Display for SshError {
@@ -111,6 +116,7 @@ impl core::fmt::Display for SshError {
             Self::DisallowedRequest => "disallowed SSH service or channel request",
             Self::VaultError => "key vault operation failed",
             Self::Disconnected => "SSH peer disconnected",
+            Self::HostKeyMismatch => "server host key does not match the pinned fingerprint",
         };
         f.write_str(msg)
     }
@@ -179,7 +185,7 @@ fn name_list_contains(list: &str, needle: &str) -> bool {
     list.split(',').any(|item| item == needle)
 }
 
-/// Borrowed inputs to the `mlkem1024-sha3-512` exchange hash `H`.
+/// Borrowed inputs to the `mlkem1024-sha3-512@newos` exchange hash `H`.
 struct ExchangeHashInput<'a> {
     v_c: &'a [u8],
     v_s: &'a [u8],
@@ -191,7 +197,7 @@ struct ExchangeHashInput<'a> {
     k_shared_hash: &'a [u8; 64],
 }
 
-/// Compute the 64-byte `SHA3-512` exchange hash `H` for `mlkem1024-sha3-512`.
+/// Compute the 64-byte `SHA3-512` exchange hash `H` for `mlkem1024-sha3-512@newos`.
 ///
 /// `H = SHA3-512(string(V_C) || string(V_S) || string(I_C) || string(I_S)
 ///              || string(K_S) || string(Q_C) || string(Q_S) || string(K))`
@@ -299,8 +305,8 @@ fn build_kexinit(role: KexRole, cookie: &[u8; 16], out: &mut [u8]) -> Result<usi
     w.write_u8(MSG_KEXINIT)?;
     w.write_raw(cookie)?;
     match role {
-        KexRole::Server => w.write_str("mlkem1024-sha3-512,kex-strict-s-v00@openssh.com")?,
-        KexRole::Client => w.write_str("mlkem1024-sha3-512,kex-strict-c-v00@openssh.com")?,
+        KexRole::Server => w.write_str("mlkem1024-sha3-512@newos,kex-strict-s-v00@openssh.com")?,
+        KexRole::Client => w.write_str("mlkem1024-sha3-512@newos,kex-strict-c-v00@openssh.com")?,
     }
     w.write_str(ALG_HOST_KEY)?;
     w.write_str(ALG_CIPHER)?;
@@ -878,10 +884,12 @@ impl SshServer {
         };
 
         let sid = *self.session_id.get_or_insert(h);
-        let (c2s, s2c) = derive_session_keys(&k_hash, &h, &sid);
+        let (mut c2s, mut s2c) = derive_session_keys(&k_hash, &h, &sid);
         k_hash.zeroize();
         self.pending_c2s = Some(c2s);
         self.pending_s2c = Some(s2c);
+        c2s.zeroize();
+        s2c.zeroize();
 
         // Send SSH_MSG_KEX_MLKEM_REPLY
         let mut reply = [0u8; MAX_PACKET_BODY];
@@ -1146,7 +1154,7 @@ impl SshClient {
         username: &str,
         user_sk: SigningKey<MlDsa87>,
         policy: HostKeyPolicy,
-        kem_seed: [u8; 64],
+        kem_seed: &[u8; 64],
     ) -> Self {
         let expected_fingerprint = match policy {
             HostKeyPolicy::Pinned(fp) => Some(fp),
@@ -1163,11 +1171,11 @@ impl SshClient {
         clippy::large_stack_frames,
         clippy::large_unopt_stack_frames
     )]
-    pub fn new(
+    fn new(
         username: &str,
         user_sk: SigningKey<MlDsa87>,
         expected_fingerprint: Option<[u8; 64]>,
-        mut kem_seed: [u8; 64],
+        kem_seed: &[u8; 64],
     ) -> Self {
         let mut user_public_key = [0u8; MLDSA87_PK_BYTES];
         {
@@ -1177,8 +1185,7 @@ impl SshClient {
 
         let kem_dk = {
             let mut seed = Seed::default();
-            seed.copy_from_slice(&kem_seed);
-            kem_seed.zeroize();
+            seed.copy_from_slice(kem_seed);
             DecapsulationKey1024::from_seed(seed)
         };
         let mut kem_ek_bytes = [0u8; MLKEM1024_EK_BYTES];
@@ -1520,7 +1527,7 @@ impl SshClient {
         if let Some(expected) = self.expected_fingerprint
             && fp != expected
         {
-            return Err(SshError::CryptoFailure);
+            return Err(SshError::HostKeyMismatch);
         }
         self.host_fingerprint = Some(fp);
 
@@ -1565,10 +1572,12 @@ impl SshClient {
         };
 
         let sid = *self.session_id.get_or_insert(h);
-        let (c2s, s2c) = derive_session_keys(&k_hash, &h, &sid);
+        let (mut c2s, mut s2c) = derive_session_keys(&k_hash, &h, &sid);
         k_hash.zeroize();
         self.pending_c2s = Some(c2s);
         self.pending_s2c = Some(s2c);
+        c2s.zeroize();
+        s2c.zeroize();
 
         self.send_packet(&[MSG_NEWKEYS])?;
         // Fail closed: without the derived key there is no cipher to switch to, and
@@ -1709,7 +1718,8 @@ mod tests {
         let expected_fp = sha3_512(&vault.host_pk);
 
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_signing_key, Some(expected_fp), [0x99u8; 64]);
+        let mut client =
+            SshClient::new("newos", user_signing_key, Some(expected_fp), &[0x99u8; 64]);
 
         let mut s_shell_buf = [0u8; 256];
         let mut c_shell_buf = [0u8; 256];
@@ -1809,6 +1819,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kexinit_offers_only_private_algorithm_names() {
+        assert!(ALG_KEX.ends_with("@newos"));
+        assert!(ALG_HOST_KEY.ends_with("@newos"));
+        let mut buf = [0u8; 256];
+        let n = build_kexinit(KexRole::Server, &[0u8; 16], &mut buf).unwrap();
+        // Skip the message type and the 16-byte cookie.
+        let mut r = WireReader::new(&buf[17..n]);
+        assert_eq!(r.read_str().unwrap().split(',').next(), Some(ALG_KEX));
+        assert_eq!(r.read_str(), Ok(ALG_HOST_KEY));
+        let n = build_kexinit(KexRole::Client, &[0u8; 16], &mut buf).unwrap();
+        let mut r = WireReader::new(&buf[17..n]);
+        assert_eq!(r.read_str().unwrap().split(',').next(), Some(ALG_KEX));
+        assert_eq!(r.read_str(), Ok(ALG_HOST_KEY));
+    }
+
     fn open_shell_pair() -> (SshServer, MockVault, SshClient) {
         let mut user_seed = DsaB32::default();
         user_seed.as_mut_slice().fill(0x77);
@@ -1817,7 +1843,7 @@ mod tests {
         user_pk.copy_from_slice(user_signing_key.verifying_key().encode().as_slice());
         let mut vault = MockVault::new(&user_pk);
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_signing_key, None, [0x99u8; 64]);
+        let mut client = SshClient::new("newos", user_signing_key, None, &[0x99u8; 64]);
         let mut s_shell = [0u8; 256];
         let mut c_shell = [0u8; 256];
         let mut tmp = [0u8; MAX_PACKET_BODY + 64];
@@ -1955,7 +1981,7 @@ mod tests {
         user_pk.copy_from_slice(user_signing_key.verifying_key().encode().as_slice());
         let mut vault = MockVault::new(&user_pk);
         let mut server = SshServer::new();
-        let mut client = SshClient::new("root", user_signing_key, None, [0x99u8; 64]);
+        let mut client = SshClient::new("root", user_signing_key, None, &[0x99u8; 64]);
         let mut wire = [0u8; MAX_PACKET_BODY + 64];
         let mut s_shell = [0u8; 64];
         let mut c_shell = [0u8; 64];
@@ -2059,7 +2085,7 @@ mod tests {
         let mut vault = MockVault::new(&user_pk);
         let wrong_fp = [0xAAu8; 64];
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_signing_key, Some(wrong_fp), [0x12u8; 64]);
+        let mut client = SshClient::new("newos", user_signing_key, Some(wrong_fp), &[0x12u8; 64]);
         let mut s_buf = [0u8; 64];
         let mut c_buf = [0u8; 64];
 
@@ -2071,11 +2097,11 @@ mod tests {
                 tmp[..n].copy_from_slice(server.pending_tx());
                 server.consume_tx(n);
                 match client.feed_rx(&tmp[..n], [0x33; 16], [0x44; 32], &mut c_buf) {
-                    Err(SshError::CryptoFailure | SshError::AuthFailed) => {
+                    Err(SshError::HostKeyMismatch) => {
                         saw_fp_err = true;
                         break;
                     }
-                    Err(other) => panic!("expected CryptoFailure/AuthFailed, got {other:?}"),
+                    Err(other) => panic!("expected HostKeyMismatch, got {other:?}"),
                     Ok(_) => {}
                 }
             }
@@ -2100,7 +2126,7 @@ mod tests {
         let mut vault = MockVault::new(&[0xEEu8; MLDSA87_PK_BYTES]);
         let expected_fp = sha3_512(&vault.host_pk);
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_sk, Some(expected_fp), [0x34u8; 64]);
+        let mut client = SshClient::new("newos", user_sk, Some(expected_fp), &[0x34u8; 64]);
         let mut s_buf = [0u8; 64];
         let mut c_buf = [0u8; 64];
 
@@ -2142,7 +2168,7 @@ mod tests {
         let mut good_vault = MockVault::new(&good_pk);
         let good_fp = sha3_512(&good_vault.host_pk);
         let mut srv2 = SshServer::new();
-        let mut cli2 = SshClient::new("newos", good_signing_key, Some(good_fp), [0x78u8; 64]);
+        let mut cli2 = SshClient::new("newos", good_signing_key, Some(good_fp), &[0x78u8; 64]);
         let mut s_buf = [0u8; 64];
         let mut c_buf = [0u8; 64];
 
@@ -2215,7 +2241,7 @@ mod tests {
         seed.as_mut_slice().fill(0x42);
         let signing_key = SigningKey::<MlDsa87>::from_seed(&seed);
         let server = SshServer::new();
-        let client = SshClient::new("newos", signing_key, None, [0x5Au8; 64]);
+        let client = SshClient::new("newos", signing_key, None, &[0x5Au8; 64]);
 
         let s_dbg = format!("{server:?}");
         assert!(s_dbg.contains("SshServer"));
@@ -2235,7 +2261,7 @@ mod tests {
 
         // 30 ASCII bytes + a 3-byte UTF-8 char ('€' = 0xE2 0x82 0xAC) crosses byte 32.
         let long_utf8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa€tail";
-        let client = SshClient::new(long_utf8, signing_key, None, [0x11u8; 64]);
+        let client = SshClient::new(long_utf8, signing_key, None, &[0x11u8; 64]);
         let stored = core::str::from_utf8(&client.username[..client.username_len])
             .expect("truncated username must remain valid UTF-8");
         assert_eq!(stored, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");

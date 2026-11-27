@@ -106,7 +106,7 @@ fn serve_vault<E: EntropySource>(
     let fp_str = core::str::from_utf8(&fp_b64).unwrap_or("?");
     let _ = writeln!(
         out,
-        "[key-pd] online ({driver_name}, hostkey=ssh-mldsa87, authorized_keys={}, SHA3-512:{fp_str})",
+        "[key-pd] online ({driver_name}, hostkey=mldsa87@newos, authorized_keys={}, SHA3-512:{fp_str})",
         AUTHORIZED_KEYS.len(),
     );
     out.flush();

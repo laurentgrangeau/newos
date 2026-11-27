@@ -10,7 +10,9 @@ use newos_key_vault::KeyVault;
 use newos_rng::EntropySource;
 use newos_shell_core::shell::{Shell, ShellHost, SysInfo};
 use newos_ssh_proto::wire::MAX_PACKET_BODY;
-use newos_ssh_proto::{ClientState, KexSignature, KeyVaultClient, SshClient, SshError, SshServer};
+use newos_ssh_proto::{
+    ClientState, HostKeyPolicy, KexSignature, KeyVaultClient, SshClient, SshError, SshServer,
+};
 use newos_storage::{BlockDevice, SECTOR_SIZE, read_caos_snapshot, write_caos_snapshot};
 
 /// Bridges `newos-ssh-proto::KeyVaultClient` directly to the real `newos-key-vault::KeyVault`.
@@ -154,11 +156,11 @@ fn run_e2e_full_pq_ssh() {
 
     // 3. Complete full ML-KEM-1024 + ML-DSA-87 + ChaCha20-Poly1305 handshake
     let mut server = Box::new(SshServer::new());
-    let mut client = Box::new(SshClient::new(
+    let mut client = Box::new(SshClient::new_with_policy(
         "newos",
         client_signing_key,
-        Some(expected_fp),
-        [0x33u8; 64],
+        HostKeyPolicy::Pinned(expected_fp),
+        &[0x33u8; 64],
     ));
     let mut s_shell_in = [0u8; 512];
     let mut c_shell_out = [0u8; 512];

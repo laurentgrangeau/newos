@@ -6,12 +6,12 @@
 //! let mut buf = [0u8; 32];
 //! let mut w = WireWriter::new(&mut buf);
 //! w.write_u32(42).unwrap();
-//! w.write_str("ssh-mldsa87").unwrap();
+//! w.write_str("mldsa87@newos").unwrap();
 //! let len = w.len();
 //!
 //! let mut r = WireReader::new(&buf[..len]);
 //! assert_eq!(r.read_u32(), Ok(42));
-//! assert_eq!(r.read_str(), Ok("ssh-mldsa87"));
+//! assert_eq!(r.read_str(), Ok("mldsa87@newos"));
 //! ```
 
 use crate::SshError;
@@ -244,7 +244,7 @@ mod tests {
         w.write_bool(false).unwrap();
         w.write_u32(0x1234_5678).unwrap();
         w.write_string(b"").unwrap();
-        w.write_str("mlkem1024-sha3-512").unwrap();
+        w.write_str("mlkem1024-sha3-512@newos").unwrap();
         w.write_raw(&[1, 2, 3]).unwrap();
         let written = w.len();
         assert!(!w.is_empty());
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(r.read_bool(), Ok(false));
         assert_eq!(r.read_u32(), Ok(0x1234_5678));
         assert_eq!(r.read_string(), Ok(&[][..]));
-        assert_eq!(r.read_str(), Ok("mlkem1024-sha3-512"));
+        assert_eq!(r.read_str(), Ok("mlkem1024-sha3-512@newos"));
         assert_eq!(r.read_exact(3), Ok(&[1, 2, 3][..]));
         assert_eq!(r.remaining(), 0);
         assert_eq!(r.read_u8(), Err(SshError::MalformedPacket));

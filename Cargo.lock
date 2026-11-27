@@ -376,6 +376,7 @@ version = "0.13.0"
 dependencies = [
  "newos-abi",
  "newos-crypto",
+ "zeroize",
 ]
 
 [[package]]
