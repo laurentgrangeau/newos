@@ -1,6 +1,7 @@
 mod error;
 mod gpt;
 mod profile;
+mod ssh_test;
 
 use error::XtaskError;
 use profile::{BuildProfile, TargetBoard};
@@ -10,6 +11,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const LIMINE_BRANCH: &str = "v9.6.7-binary";
@@ -168,6 +170,11 @@ impl BuildMode {
         matches!(self, Self::Release)
     }
 }
+
+/// Authorized-keys file embedded into `newos-key-pd` for this invocation instead of the
+/// developer's own (`NEWOS_SSH_AUTHORIZED_KEYS` or `authorized_keys.mldsa87`). Set only by
+/// `ssh-test`, which generates a throwaway key.
+static AUTHORIZED_KEYS_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootMode {
@@ -415,6 +422,7 @@ fn run(args: &[String]) -> Result<(), XtaskError> {
         "mutants" => run_mutants(&root, &args[1..]),
         "fuzz" => run_fuzz(&root, &args[1..]),
         "chaos" => run_chaos(&root, &args[1..], mode),
+        "ssh-test" => run_ssh_test(&root, &args[1..], mode),
         "audit-elf" => run_audit_elf(&root, &args[1..], mode),
         "bench-check" => run_bench_check(&root),
         "qemu-matrix" => run_qemu_matrix(&root, mode),
@@ -427,7 +435,7 @@ fn run(args: &[String]) -> Result<(), XtaskError> {
         "bench" => run_bench(&root, &args[1..]),
         "help" | "-h" | "--help" => {
             eprintln!(
-                "Usage: cargo xtask <config|feature-matrix|rpi5-image|build|run|test|host-test|miri|verify|coverage|mutants|fuzz|chaos|audit-elf|bench|bench-check> [options]\n\
+                "Usage: cargo xtask <config|feature-matrix|rpi5-image|build|run|test|host-test|ssh-test|miri|verify|coverage|mutants|fuzz|chaos|audit-elf|bench|bench-check> [options]\n\
                  Options:\n\
                    --profile <profiles/*.toml>            Load declarative TOML system composition profile\n\
                    --board <rpi5|qemu-virt>               Override target board\n\
@@ -544,6 +552,11 @@ fn build_user_elf(
         "-Z",
         "build-std-features=compiler-builtins-mem",
     ]);
+    if pkg == "newos-key-pd"
+        && let Some(keys) = AUTHORIZED_KEYS_OVERRIDE.get()
+    {
+        cmd.env("NEWOS_SSH_AUTHORIZED_KEYS", keys);
+    }
     if let Some(feats) = features {
         cmd.arg("--no-default-features");
         if !feats.is_empty() {
@@ -1088,6 +1101,37 @@ fn run_chaos(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskE
     run_qemu(root, &profile, BootMode::AutomatedTest, mode)
 }
 
+/// On-target SSH login test: boot the full system with a throwaway authorized key and a
+/// loopback port forward on a free port, then log in with the in-tree client.
+fn run_ssh_test(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskError> {
+    let mut build = Command::new("cargo");
+    build
+        .current_dir(root)
+        .args(["build", "--package", "newos-ssh"]);
+    if mode.is_release() {
+        build.arg("--release");
+    }
+    run_checked(&mut build, "cargo build (newos-ssh client)")?;
+    let profile_dir = if mode.is_release() {
+        "release"
+    } else {
+        "debug"
+    };
+    let client = root.join("target").join(profile_dir).join("newos-ssh");
+
+    let work = root.join("target/ssh-test");
+    let keys = ssh_test::generate_keys(&client, &work)?;
+    AUTHORIZED_KEYS_OVERRIDE
+        .set(keys.authorized_pub.clone())
+        .map_err(|_| XtaskError::Cli("authorized-keys override was already set".to_string()))?;
+
+    let profile = resolve_profile(root, args, TargetBoard::QemuVirt)?;
+    let port = ssh_test::free_loopback_port()?;
+    let netdev_arg = format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22");
+    let qemu = qemu_command(root, &profile, BootMode::Interactive, mode, &netdev_arg)?;
+    ssh_test::run(&client, qemu, &work, &keys, port)
+}
+
 /// Audit compiled `AArch64` kernel & EL0 PD ELFs for W^X (zero RWX segments) and RELRO/PIE.
 fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskError> {
     let profile = resolve_profile(root, args, TargetBoard::QemuVirt)?;
@@ -1446,12 +1490,15 @@ fn run_qemu_automated(qemu: &mut Command) -> Result<(), XtaskError> {
     Ok(())
 }
 
-fn run_qemu(
+/// Build the boot disk and the QEMU command line for it. `netdev_arg` is the user-mode
+/// network backend, including any host port forward.
+fn qemu_command(
     root: &Path,
     profile: &BuildProfile,
     boot_mode: BootMode,
     mode: BuildMode,
-) -> Result<(), XtaskError> {
+    netdev_arg: &str,
+) -> Result<Command, XtaskError> {
     let disk_path = build_uefi_disk(root, profile, boot_mode, mode)?;
     let firmware = find_firmware()?;
     let disk_str = disk_path
@@ -1460,12 +1507,6 @@ fn run_qemu(
 
     let pflash_arg = format!("if=pflash,format=raw,readonly=on,file={firmware}");
     let boot_drive_arg = format!("if=none,id=bootdisk,format=raw,readonly=on,file={disk_str}");
-
-    // Bind SSH host forwarding strictly to loopback (`127.0.0.1`) and only in interactive mode (`N19`).
-    let netdev_arg = match boot_mode {
-        BootMode::Interactive => "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
-        BootMode::AutomatedTest => "user,id=net0",
-    };
 
     let mut qemu = Command::new("qemu-system-aarch64");
     qemu.args([
@@ -1499,6 +1540,21 @@ fn run_qemu(
         "-device",
         "virtio-blk-device,drive=bootdisk",
     ]);
+    Ok(qemu)
+}
+
+fn run_qemu(
+    root: &Path,
+    profile: &BuildProfile,
+    boot_mode: BootMode,
+    mode: BuildMode,
+) -> Result<(), XtaskError> {
+    // Bind SSH host forwarding strictly to loopback (`127.0.0.1`) and only in interactive mode (`N19`).
+    let netdev_arg = match boot_mode {
+        BootMode::Interactive => "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
+        BootMode::AutomatedTest => "user,id=net0",
+    };
+    let mut qemu = qemu_command(root, profile, boot_mode, mode, netdev_arg)?;
 
     match boot_mode {
         BootMode::Interactive => {

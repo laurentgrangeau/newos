@@ -65,6 +65,8 @@ jobs:
         run: cargo xtask test
       - name: Run 4-core QEMU release boot test
         run: cargo xtask test --release
+      - name: Run on-target SSH login test
+        run: cargo xtask ssh-test
 
   kani-verification:
     name: Kani Formal Verification Proofs
