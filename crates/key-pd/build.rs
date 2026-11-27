@@ -200,6 +200,10 @@ fn run() -> Result<(), BuildError> {
             });
         }
         let bytes = hex_seed.as_bytes();
+        println!(
+            "cargo:warning=newos-key-pd: a build-time host-key seed is being compiled into the image; \
+             anyone who can read the image or the build directory can impersonate this host"
+        );
         generated.push_str("pub const HOST_KEY_SEED: Option<[u8; 32]> = Some([\n    ");
         for i in 0..HOST_KEY_SEED_BYTES {
             let hi = parse_hex_nibble(bytes[i * 2], "NEWOS_HOST_KEY_SEED", i * 2)?;

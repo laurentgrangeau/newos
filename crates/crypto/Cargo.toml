@@ -19,5 +19,10 @@ ml-kem = { version = "0.3", default-features = false, features = ["zeroize"], op
 subtle = { version = "2", default-features = false, optional = true }
 zeroize = { version = "1", default-features = false, features = ["derive"], optional = true }
 
+[dev-dependencies]
+# Reference implementations for differential tests of the in-tree SHA-3 and SHAKE code.
+sha3 = "0.12"
+shake = "0.1"
+
 [lints]
 workspace = true

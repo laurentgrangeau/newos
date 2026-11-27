@@ -740,10 +740,11 @@ impl SshServer {
                 self.handle_kex_mlkem_init(payload, vault)
             }
             (ServerState::AwaitNewKeys, MSG_NEWKEYS) => {
-                if let Some(mut c2s_key) = self.pending_c2s.take() {
-                    self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_key));
-                    c2s_key.zeroize();
-                }
+                // Fail closed: without the derived key there is no cipher to switch to, and
+                // carrying on would continue the session in cleartext.
+                let mut c2s_key = self.pending_c2s.take().ok_or(SshError::CryptoFailure)?;
+                self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_key));
+                c2s_key.zeroize();
                 self.rx_seq = 0;
                 self.state = ServerState::AwaitServiceReq;
                 Ok(0)
@@ -785,6 +786,9 @@ impl SshServer {
                 vault.close_session();
                 Err(SshError::Disconnected)
             }
+            // Once the receive cipher is active, the transport-layer filler messages must be
+            // accepted and ignored (RFC 4253 section 11). Before that they are rejected above.
+            (_, MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) if self.rx_cipher.is_some() => Ok(0),
             _ => Err(SshError::StrictKexViolation),
         }
     }
@@ -856,10 +860,11 @@ impl SshServer {
 
         // Send SSH_MSG_NEWKEYS and activate TX cipher + strict-KEX seq reset
         self.send_packet(&[MSG_NEWKEYS])?;
-        if let Some(mut s2c_key) = self.pending_s2c.take() {
-            self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_key));
-            s2c_key.zeroize();
-        }
+        // Fail closed: without the derived key there is no cipher to switch to, and
+        // carrying on would continue the session in cleartext.
+        let mut s2c_key = self.pending_s2c.take().ok_or(SshError::CryptoFailure)?;
+        self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_key));
+        s2c_key.zeroize();
         self.tx_seq = 0;
         self.state = ServerState::AwaitNewKeys;
         Ok(0)
@@ -879,10 +884,7 @@ impl SshServer {
         let username = r.read_str()?;
         let service = r.read_str()?;
         let method = r.read_str()?;
-        if !matches!(username, "newos" | "root")
-            || service != "ssh-connection"
-            || method != "publickey"
-        {
+        if username != "newos" || service != "ssh-connection" || method != "publickey" {
             self.send_userauth_failure()?;
             return Err(SshError::AuthFailed);
         }
@@ -1390,10 +1392,11 @@ impl SshClient {
                 self.handle_kex_mlkem_reply(payload)
             }
             (ClientState::AwaitNewKeys, MSG_NEWKEYS) => {
-                if let Some(mut s2c_k) = self.pending_s2c.take() {
-                    self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_k));
-                    s2c_k.zeroize();
-                }
+                // Fail closed: without the derived key there is no cipher to switch to, and
+                // carrying on would continue the session in cleartext.
+                let mut s2c_k = self.pending_s2c.take().ok_or(SshError::CryptoFailure)?;
+                self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_k));
+                s2c_k.zeroize();
                 self.rx_seq = 0;
 
                 let mut req = [0u8; 64];
@@ -1450,6 +1453,8 @@ impl SshClient {
             (_, MSG_CHANNEL_EOF | MSG_CHANNEL_CLOSE | MSG_DISCONNECT) => {
                 Err(SshError::Disconnected)
             }
+            // See the server: filler messages are ignored once the receive cipher is active.
+            (_, MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) if self.rx_cipher.is_some() => Ok(0),
             _ => Err(SshError::StrictKexViolation),
         }
     }
@@ -1520,10 +1525,11 @@ impl SshClient {
         self.pending_s2c = Some(s2c);
 
         self.send_packet(&[MSG_NEWKEYS])?;
-        if let Some(mut c2s_k) = self.pending_c2s.take() {
-            self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_k));
-            c2s_k.zeroize();
-        }
+        // Fail closed: without the derived key there is no cipher to switch to, and
+        // carrying on would continue the session in cleartext.
+        let mut c2s_k = self.pending_c2s.take().ok_or(SshError::CryptoFailure)?;
+        self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_k));
+        c2s_k.zeroize();
         self.tx_seq = 0;
         self.state = ClientState::AwaitNewKeys;
         Ok(0)
@@ -1709,6 +1715,95 @@ mod tests {
             .feed_rx(&wire[..s_len], [0; 16], [0; 32], &mut c_shell_buf)
             .unwrap();
         assert_eq!(&c_shell_buf[..n_out], b"count: 5\n");
+
+        // Filler messages after authentication are accepted and ignored in both directions,
+        // and the session keeps working afterwards.
+        for filler in [MSG_IGNORE, MSG_DEBUG, MSG_UNIMPLEMENTED] {
+            client.send_packet(&[filler, 0, 0, 0, 0]).unwrap();
+            let len = client.pending_tx().len();
+            wire[..len].copy_from_slice(client.pending_tx());
+            client.consume_tx(len);
+            assert_eq!(
+                server.feed_rx(&wire[..len], &mut vault, &mut s_shell_buf),
+                Ok(0),
+                "server must ignore message type {filler} after authentication"
+            );
+            server.send_packet(&[filler, 0, 0, 0, 0]).unwrap();
+            let len = server.pending_tx().len();
+            wire[..len].copy_from_slice(server.pending_tx());
+            server.consume_tx(len);
+            assert_eq!(
+                client.feed_rx(&wire[..len], [0; 16], [0; 32], &mut c_shell_buf),
+                Ok(0),
+                "client must ignore message type {filler} after authentication"
+            );
+        }
+        assert!(server.is_shell_open());
+        client.send_shell_input(b"sys\n").unwrap();
+        let c_len = client.pending_tx().len();
+        wire[..c_len].copy_from_slice(client.pending_tx());
+        client.consume_tx(c_len);
+        let n_in = server
+            .feed_rx(&wire[..c_len], &mut vault, &mut s_shell_buf)
+            .unwrap();
+        assert_eq!(&s_shell_buf[..n_in], b"sys\n");
+    }
+
+    #[test]
+    fn newkeys_without_a_derived_key_fails_closed() {
+        // A server that is told to switch keys without having derived any must refuse rather
+        // than continue the session in cleartext.
+        let mut vault = MockVault::new(&[0u8; MLDSA87_PK_BYTES]);
+        let mut server = SshServer::new();
+        let mut shell = [0u8; 64];
+        assert_eq!(server.feed_rx(SSH_BANNER, &mut vault, &mut shell), Ok(0));
+        server.state = ServerState::AwaitNewKeys;
+        assert!(server.pending_c2s.is_none());
+        let mut pkt = [0u8; 64];
+        let mut seq = 0u64;
+        let n = encode_packet(&[MSG_NEWKEYS], None, &mut seq, &mut pkt).unwrap();
+        assert_eq!(
+            server.feed_rx(&pkt[..n], &mut vault, &mut shell),
+            Err(SshError::CryptoFailure)
+        );
+        assert!(server.rx_cipher.is_none());
+        assert_ne!(server.state, ServerState::AwaitServiceReq);
+    }
+
+    #[test]
+    fn userauth_rejects_login_names_other_than_newos() {
+        // The key is authorized; only the login name differs from the one accepted name.
+        let mut user_seed = DsaB32::default();
+        user_seed.as_mut_slice().fill(0x77);
+        let user_signing_key = SigningKey::<MlDsa87>::from_seed(&user_seed);
+        let mut user_pk = [0u8; MLDSA87_PK_BYTES];
+        user_pk.copy_from_slice(user_signing_key.verifying_key().encode().as_slice());
+        let mut vault = MockVault::new(&user_pk);
+        let mut server = SshServer::new();
+        let mut client = SshClient::new("root", user_signing_key, None, [0x99u8; 64]);
+        let mut wire = [0u8; MAX_PACKET_BODY + 64];
+        let mut s_shell = [0u8; 64];
+        let mut c_shell = [0u8; 64];
+        let mut server_err = None;
+        for _ in 0..32 {
+            let c_len = client.pending_tx().len();
+            if c_len > 0 {
+                wire[..c_len].copy_from_slice(client.pending_tx());
+                client.consume_tx(c_len);
+                if let Err(e) = server.feed_rx(&wire[..c_len], &mut vault, &mut s_shell) {
+                    server_err = Some(e);
+                    break;
+                }
+            }
+            let s_len = server.pending_tx().len();
+            if s_len > 0 {
+                wire[..s_len].copy_from_slice(server.pending_tx());
+                server.consume_tx(s_len);
+                let _ = client.feed_rx(&wire[..s_len], [7; 16], [9; 32], &mut c_shell);
+            }
+        }
+        assert_eq!(server_err, Some(SshError::AuthFailed));
+        assert!(!server.is_shell_open());
     }
 
     #[test]

@@ -277,6 +277,59 @@ impl crate::Xof for Shake256 {
 mod tests {
     use super::*;
 
+    /// Deterministic, non-repeating test input.
+    fn pattern(buf: &mut [u8]) {
+        let mut x = 0x243F_6A88_85A3_08D3u64;
+        for b in buf.iter_mut() {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *b = x.to_be_bytes()[0];
+        }
+    }
+
+    #[test]
+    fn sha3_512_matches_reference_implementation_at_every_length_up_to_300() {
+        use ::sha3::Digest;
+        // Covers empty input, every position around the 72-byte rate boundary, and inputs
+        // spanning up to five blocks.
+        let mut data = [0u8; 300];
+        pattern(&mut data);
+        for len in 0..=data.len() {
+            let expected = ::sha3::Sha3_512::digest(&data[..len]);
+            assert_eq!(
+                sha3_512(&data[..len]).as_slice(),
+                expected.as_slice(),
+                "SHA3-512 mismatch at input length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn shake256_matches_reference_implementation_across_block_boundaries() {
+        use ::shake::digest::{ExtendableOutput, Update, XofReader};
+        // Input lengths around the 136-byte rate and the sizes production uses (72..=96 for
+        // the CSPRNG, 208 for session-key derivation); output lengths within one block, at
+        // the block boundary, and across several squeezed blocks.
+        let mut data = [0u8; 300];
+        pattern(&mut data);
+        for in_len in [0, 1, 71, 72, 73, 96, 135, 136, 137, 208, 271, 272, 273, 300] {
+            for out_len in [1, 32, 64, 135, 136, 137, 200, 272, 273, 512] {
+                let mut expected = [0u8; 512];
+                let mut reference = ::shake::Shake256::default();
+                reference.update(&data[..in_len]);
+                reference.finalize_xof().read(&mut expected[..out_len]);
+                let mut actual = [0u8; 512];
+                shake256(&data[..in_len], &mut actual[..out_len]);
+                assert_eq!(
+                    actual[..out_len],
+                    expected[..out_len],
+                    "SHAKE256 mismatch at input length {in_len}, output length {out_len}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn fips202_sha3_512_empty_vector() {
         const EMPTY: [u8; 64] = sha3_512(b"");
