@@ -1181,6 +1181,71 @@ mod tests {
     }
 
     #[test]
+    fn rate_limited_commit_succeeds_on_retry_without_resending_the_transcript() {
+        let vault =
+            KeyVault::new(DeterministicTestEntropy(0x9100), b"retry", &[]).expect("vault init");
+        let mut srv = KeyVaultServer::new(vault);
+        let commit = key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_COMMIT, 0);
+        let reset = key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_RESET, 0);
+        // Another peer burns the whole burst of four tokens at t = 1000 ms.
+        for i in 0u8..4 {
+            assert_eq!(
+                srv.handle_ipc_word(key_ipc::BADGE_SSH, reset, 1_000),
+                (key_ipc::REPLY_OK, None)
+            );
+            push_ipc_chunks(
+                &mut srv,
+                key_ipc::OP_SIGN_KEX_PUSH_BASE,
+                &sha3_512(&[b'x', i]),
+                1_000,
+            );
+            assert_eq!(
+                srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_000),
+                (key_ipc::REPLY_OK, None)
+            );
+        }
+        // A legitimate handshake arrives while the bucket is empty.
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, reset, 1_010),
+            (key_ipc::REPLY_OK, None)
+        );
+        push_ipc_chunks(
+            &mut srv,
+            key_ipc::OP_SIGN_KEX_PUSH_BASE,
+            &sha3_512(b"legitimate"),
+            1_010,
+        );
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_010),
+            (key_ipc::REPLY_RATE_LIMITED, None)
+        );
+        // Still limited 100 ms later; nothing was signed, so no nonce is readable.
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_110),
+            (key_ipc::REPLY_RATE_LIMITED, None)
+        );
+        assert_eq!(
+            srv.handle_ipc_word(
+                key_ipc::BADGE_SSH,
+                key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, 0),
+                1_110
+            ),
+            (0, None)
+        );
+        // Once a token has refilled, the same staged transcript is signed on a plain retry.
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_260),
+            (key_ipc::REPLY_OK, None)
+        );
+        let (nonce_word, _) = srv.handle_ipc_word(
+            key_ipc::BADGE_SSH,
+            key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, 0),
+            1_260,
+        );
+        assert_ne!(nonce_word, 0);
+    }
+
+    #[test]
     fn sign_kex_hash_rejects_backwards_clock_rate_limit_bypass() {
         let mut vault = KeyVault::new(DeterministicTestEntropy(0x9002), b"backwards-clk", &[])
             .expect("vault init");

@@ -358,6 +358,240 @@ impl AeadCipher for OpenSshChaCha20Poly1305 {
 mod tests {
     use super::*;
 
+    // Vectors below were produced by an independent big-integer reference written from
+    // RFC 8439 and OpenSSH PROTOCOL.chacha20poly1305, first checked against the RFC 8439
+    // section 2.3.2 and 2.5.2 vectors that this module also asserts. Regenerate with
+    // `python3 crates/crypto/vectors/aead_reference.py`.
+    fn unhex(hex: &str, out: &mut [u8]) -> usize {
+        assert_eq!(hex.len() % 2, 0);
+        let n = hex.len() / 2;
+        assert!(n <= out.len());
+        for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            let pair = core::str::from_utf8(pair).expect("ascii");
+            *slot = u8::from_str_radix(pair, 16).expect("hex digit");
+        }
+        n
+    }
+
+    #[test]
+    fn poly1305_matches_reference_on_boundary_and_reduction_cases() {
+        // (description, one-time key, message, expected tag)
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "empty message",
+                "e66ce773d65ccbb29d90a6c41218610a9f04dd59425a45ef459618dfece4844b",
+                "",
+                "9f04dd59425a45ef459618dfece4844b",
+            ),
+            (
+                "15 bytes",
+                "2c331d457c7976188453f81eec098b2b9aa7814ccaa4a5fa1078e518846e1d46",
+                "46070ca5e54c834e8ea734cc8bd39a",
+                "0697b0e6bbafbaffce22fcc5b37d0335",
+            ),
+            (
+                "exactly one block",
+                "82d9285898cf7a511e21f248faf4ec2892c9ec585cc54091285f088aba23b197",
+                "909dc181e69046995db466a553d85fc6",
+                "4869ccc83ad15eee7e6e045a94aba5ac",
+            ),
+            (
+                "one block plus one byte",
+                "bcbd6168ecafa1da718905b610ce75a6118703221bad6216aa36320775d076b6",
+                "75884b424eaab2325e4dae5de3987fe28a",
+                "d794f5d748206186a3a23ed70237fd36",
+            ),
+            (
+                "all-ones key and message (maximal limbs)",
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                concat!(
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                ),
+                "900fe32bc15fa8d7bca8efe4c7e37eb1",
+            ),
+            (
+                "accumulator ends at p - 1 (no final subtraction)",
+                "0100000000000000000000000000000000000000000000000000000000000000",
+                "fffffffffffffffffffffffffffffffffbffffffffffffffffffffffffffffff",
+                "faffffffffffffffffffffffffffffff",
+            ),
+            (
+                "accumulator ends at exactly p (reduces to 0)",
+                "0100000000000000000000000000000000000000000000000000000000000000",
+                "fffffffffffffffffffffffffffffffffcffffffffffffffffffffffffffffff",
+                "00000000000000000000000000000000",
+            ),
+            (
+                "accumulator ends at p + 1 (reduces to 1)",
+                "0100000000000000000000000000000000000000000000000000000000000000",
+                "fffffffffffffffffffffffffffffffffdffffffffffffffffffffffffffffff",
+                "01000000000000000000000000000000",
+            ),
+            (
+                "r = 2 with all-ones block",
+                "0200000000000000000000000000000000000000000000000000000000000000",
+                "ffffffffffffffffffffffffffffffff",
+                "03000000000000000000000000000000",
+            ),
+            (
+                "s addition carries out of 128 bits",
+                "02000000000000000000000000000000ffffffffffffffffffffffffffffffff",
+                "02000000000000000000000000000000",
+                "03000000000000000000000000000000",
+            ),
+            (
+                "random 31 bytes",
+                "00f921b87fefbf9f0f98b86bce28b8eb44289b552770ae2fbc4444bebd8d3fb3",
+                "037aa16735b1159337fd0c51bd5f8af2115087f3ad1dd28a859a839658780d",
+                "b782655a3a8f590313499b3dd5e1237d",
+            ),
+            (
+                "random 32 bytes",
+                "ba8e27113ea2c34ae49c9c8661b7a28ae294c433932bb459422886e23e45f96e",
+                "eb9d33effbc69c7fd175778fb0a34fe87e65959031815b8ae42158aabf66c97e",
+                "3a5ceee4b5c847f0268cec9d2196f2ca",
+            ),
+            (
+                "random 33 bytes",
+                "49592472c82955d831707a3cf4bbf7e0658605b32e3d9ebe850a4c3389bd0d08",
+                concat!(
+                    "08953ea4acf80b112589a740dfacfb716615874335fa4881d00f696570e88e1a",
+                    "29",
+                ),
+                "9db21468a646501bf0c8d4d1c5ededf6",
+            ),
+            (
+                "random 63 bytes",
+                "1e92f8fd7521edd8021b530f1b80fbbc3737b25daebe0da8df7e27eacbd9fd21",
+                concat!(
+                    "9119c78c5d99066cc75f491499a5e231e7a99c5b8abf195f9e412663e5350003",
+                    "e6099d16dd26c0adbd9f5cf4210d0a2dd2e8d9a983e6eef1dcb6448109b9e5",
+                ),
+                "78cbc26a1444da4670e09bc1aa1e8de5",
+            ),
+            (
+                "random 64 bytes",
+                "028e0b5222ea591a36a6527ceab9b529a82afd7e1df992bf0a2c687bb0e4ab34",
+                concat!(
+                    "8ac062cc8981bd113d25f23f90273d361f3ab4338b82865ff038aac80bc03108",
+                    "7e9ca0bdd9f351b694bc8e31bd9ae46dba0af3199c2d05894a4782e7b8005249",
+                ),
+                "a0e44f0357f93c3f81a526e0ecf56feb",
+            ),
+            (
+                "random 65 bytes",
+                "955c2b905c5d01a80b6aa7961ade99fcfef7cf8d2f1a092ab5f2aa923a99c0cf",
+                concat!(
+                    "49e4e3996927789c94e64a083ea50b5c5c7f7b571b5e21796e3f4cb7709e91f7",
+                    "95f4bed289a4b05d88605675e3607b40aa8afe59c53e19af2da6ce667a280b34",
+                    "4d",
+                ),
+                "c6019044b2e9552bd0bd6c834f3915e0",
+            ),
+            (
+                "random 80 bytes",
+                "08a30f56f13f9d4c5bb92ee44805ee21605f5fcfe693e8e0ff917122984282bc",
+                concat!(
+                    "9b044c18496cbb3f87c7ded856f6e7f48debaa749d344a4b0e6d75ca59d050bd",
+                    "e4daf5f58e19d9234b52d960879036961a6a57ab72038946264b6c964c5fdc66",
+                    "32bc92741d3de89aaf820d5ef488b1c5",
+                ),
+                "9678460570843f05b1e3d76d8eb31fad",
+            ),
+        ];
+        for (name, otk_hex, msg_hex, tag_hex) in cases {
+            let mut otk = [0u8; 32];
+            assert_eq!(unhex(otk_hex, &mut otk), 32);
+            let mut msg = [0u8; 96];
+            let msg_len = unhex(msg_hex, &mut msg);
+            let mut tag = [0u8; TAG_LEN];
+            assert_eq!(unhex(tag_hex, &mut tag), TAG_LEN);
+            assert_eq!(poly1305_mac(&otk, &msg[..msg_len]), tag, "Poly1305: {name}");
+        }
+    }
+
+    #[test]
+    fn chacha20_keystream_matches_reference_across_block_boundaries() {
+        // 200 bytes starting at block counter 1: three full blocks and a partial one.
+        let mut key = [0u8; 32];
+        assert_eq!(
+            unhex(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                &mut key
+            ),
+            32
+        );
+        let mut nonce = [0u8; 12];
+        assert_eq!(unhex("000000000000004a00000000", &mut nonce), 12);
+        let mut data = [0u8; 200];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 7 + 3).to_le_bytes()[0];
+        }
+        let mut expected = [0u8; 200];
+        assert_eq!(
+            unhex(
+                concat!(
+                    "214540eb5f3df4d5149c6e3fef3d7881ff699e0ab2ba9b46d5fd732c593d1aa4",
+                    "69d1fb5b8d660786ae5b5dfdda15d6782a16db28a948494961b3b5ec57d3f40b",
+                    "aa6ca547e085e2b5d9c8f738fb53e15215ee75253fefd117989bbcba4382ccd9",
+                    "9a21df62a545e15d1a85033d67e37b27e079552b5c1627e5c3a9e5885effb191",
+                    "4b6797d4f13530f48ab72731908e16095a548a4ece5bb06ebd1af3ef4104748c",
+                    "691822d58749032403ce97d8c5781ba99e5a9723755761134a2f9f9c29fb5e2f",
+                    "ed99a4bfa5eb6428",
+                ),
+                &mut expected
+            ),
+            200
+        );
+        chacha20_xor(&key, 1, &nonce, &mut data);
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn openssh_packet_matches_reference_construction() {
+        // Fixes the key split (first half encrypts the payload and derives the Poly1305 key,
+        // second half encrypts the length), the nonce layout and the counter values.
+        let mut key = [0u8; 64];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i * 5 + 1).to_le_bytes()[0];
+        }
+        let mut packet = [0u8; 36];
+        packet[..4].copy_from_slice(&32u32.to_be_bytes());
+        for (i, b) in packet[4..].iter_mut().enumerate() {
+            *b = (i * 11 + 2).to_le_bytes()[0];
+        }
+        let plain = packet;
+        let mut expected = [0u8; 36];
+        assert_eq!(
+            unhex(
+                concat!(
+                    "04bc91ecd2dec35fb075a8214a44302f95b69ab85430c18e1ab5151af58f9975",
+                    "fefc77da",
+                ),
+                &mut expected
+            ),
+            36
+        );
+        let mut expected_tag = [0u8; TAG_LEN];
+        assert_eq!(
+            unhex("aa6d487455f37d85b5d51cf7cd7720e8", &mut expected_tag),
+            TAG_LEN
+        );
+
+        let cipher = OpenSshChaCha20Poly1305::new(&key);
+        let seq = 0x0102030405060708_u64;
+        let tag = cipher.seal_in_place(seq, &mut packet);
+        assert_eq!(packet, expected);
+        assert_eq!(tag, expected_tag);
+        assert_eq!(
+            cipher.decrypt_length(seq, [packet[0], packet[1], packet[2], packet[3]]),
+            32
+        );
+        assert!(cipher.open_in_place(seq, &mut packet, &tag));
+        assert_eq!(packet[4..], plain[4..]);
+    }
+
     #[test]
     fn rfc8439_poly1305_known_answer_vector() {
         // RFC 8439 Section 2.5.2 test vector

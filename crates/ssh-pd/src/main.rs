@@ -33,6 +33,10 @@ fn ipc_call_retry(ep: CapId, word: u64) -> Result<u64, SysError> {
     Err(SysError::WouldBlock)
 }
 
+/// How long a handshake waits for a signing token before giving up: 40 attempts, 100 ms apart.
+const SIGN_COMMIT_ATTEMPTS: usize = 40;
+const SIGN_COMMIT_RETRY_MS: u64 = 100;
+
 /// RPC client talking exclusively to `newos-key-pd` (PD 3) over `CapId::BOOTSTRAP_KEY_EP`.
 struct IpcKeyVault;
 
@@ -88,11 +92,27 @@ impl KeyVaultClient for IpcKeyVault {
                 return Err(SshError::VaultError);
             }
         }
-        if ipc_call_retry(
-            CapId::BOOTSTRAP_KEY_EP,
-            key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_COMMIT, 0),
-        ) != Ok(key_ipc::REPLY_OK)
-        {
+        // The vault limits how often it signs. A handshake that arrives while the bucket is
+        // empty waits for the next token (one every 250 ms) instead of being dropped, so a peer
+        // that burns tokens with throwaway handshakes delays a legitimate login but cannot
+        // lock it out. The transcript hash stays staged in the vault between attempts.
+        let mut committed = false;
+        for _ in 0..SIGN_COMMIT_ATTEMPTS {
+            match ipc_call_retry(
+                CapId::BOOTSTRAP_KEY_EP,
+                key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_COMMIT, 0),
+            ) {
+                Ok(key_ipc::REPLY_OK) => {
+                    committed = true;
+                    break;
+                }
+                Ok(key_ipc::REPLY_RATE_LIMITED) => {
+                    let _ = newos_user_rt::sleep_ms(SIGN_COMMIT_RETRY_MS);
+                }
+                _ => break,
+            }
+        }
+        if !committed {
             return Err(SshError::VaultError);
         }
         let mut sig = [0u8; MLDSA87_SIG_BYTES];
