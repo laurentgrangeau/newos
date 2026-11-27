@@ -112,9 +112,14 @@ impl StandaloneShellHost {
     /// client that has stopped reading altogether cannot stall the shell indefinitely.
     /// Returns `false` if `ssh-pd` did not take the chunk in time.
     fn send_ssh_output_chunk(word: u64) -> bool {
-        for _ in 0..2_000 {
+        for attempt in 0..2_008u32 {
             match newos_user_rt::ipc_send(CapId::BOOTSTRAP_SSH_OUT_EP, word) {
                 Ok(()) => return true,
+                // `ssh-pd` usually takes the previous chunk as soon as it runs: hand it the
+                // CPU a few times before falling back to timed waits.
+                Err(SysError::WouldBlock) if attempt < 8 => {
+                    let _ = newos_user_rt::yield_now();
+                }
                 Err(SysError::WouldBlock) => {
                     let _ = newos_user_rt::sleep_ms(1);
                 }

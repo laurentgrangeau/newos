@@ -95,6 +95,7 @@ enum ClientError {
     HostKeyMismatch,
     InvalidFingerprint,
     HandshakeTimedOut,
+    ServerStalled,
     UnexpectedEofDuringHandshake,
     SshProtocol {
         context: &'static str,
@@ -152,6 +153,7 @@ impl fmt::Display for ClientError {
                 "invalid `--fingerprint`: expected `SHA3-512:` followed by 86 base64 characters",
             ),
             Self::HandshakeTimedOut => f.write_str("handshake did not complete in time"),
+            Self::ServerStalled => f.write_str("server stopped accepting input"),
             Self::UnexpectedEofDuringHandshake => {
                 f.write_str("server closed connection during handshake")
             }
@@ -175,6 +177,9 @@ impl From<io::Error> for ClientError {
         Self::io("I/O error", source)
     }
 }
+
+/// Longest time the client waits for the server to accept more input.
+const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Longest time the client waits for the handshake to complete.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -470,6 +475,53 @@ fn run_handshake(
     Ok(())
 }
 
+/// What one read from the server produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerRead {
+    /// Bytes arrived and were processed.
+    Data,
+    /// Nothing arrived within the read timeout.
+    Idle,
+    /// The server closed the connection.
+    Closed,
+}
+
+/// Read once from the server, print any shell output, and send whatever the engine queued in
+/// response (window adjustments).
+fn pump_server_output(
+    client: &mut SshClient,
+    stream: &mut TcpStream,
+    cookie: [u8; 16],
+    sign_rnd: &[u8; 32],
+) -> Result<ServerRead, ClientError> {
+    let mut net_buf = [0u8; 4096];
+    let mut shell_out = [0u8; 4096];
+    match stream.read(&mut net_buf) {
+        Ok(0) => Ok(ServerRead::Closed),
+        Ok(r) => {
+            let out_n = client
+                .feed_rx(&net_buf[..r], cookie, *sign_rnd, &mut shell_out)
+                .map_err(|source| ClientError::SshProtocol {
+                    context: "SSH rx",
+                    source,
+                })?;
+            if out_n > 0 {
+                let mut clean = [0u8; 4096];
+                let clean_n = sanitize_terminal_output(&shell_out[..out_n], &mut clean);
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(&clean[..clean_n]);
+                let _ = stdout.flush();
+            }
+            flush_client_tx(client, stream)?;
+            Ok(ServerRead::Data)
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            Ok(ServerRead::Idle)
+        }
+        Err(e) => Err(ClientError::io("tcp read", e)),
+    }
+}
+
 fn run_shell_session(
     client: &mut SshClient,
     stream: &mut TcpStream,
@@ -480,10 +532,7 @@ fn run_shell_session(
         "[newos-ssh] Connected (mlkem1024-sha3-512@newos + mldsa87@newos + chacha20-poly1305)"
     );
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
     let mut line = String::new();
-    let mut net_buf = [0u8; 4096];
-    let mut shell_out = [0u8; 4096];
 
     loop {
         line.clear();
@@ -493,37 +542,35 @@ fn run_shell_session(
         if n == 0 {
             break;
         }
-        client
-            .send_shell_input(line.as_bytes())
-            .map_err(|source| ClientError::SshProtocol {
-                context: "send shell input",
-                source,
-            })?;
-        flush_client_tx(client, stream)?;
+        // The engine takes only what the server's window allows; the rest waits for the
+        // server to hand window back.
+        let mut rest = line.as_bytes();
+        let stall_deadline = Instant::now() + INPUT_STALL_TIMEOUT;
         loop {
-            match stream.read(&mut net_buf) {
-                Ok(0) => return Ok(()),
-                Ok(r) => {
-                    let out_n = client
-                        .feed_rx(&net_buf[..r], cookie, *sign_rnd, &mut shell_out)
-                        .map_err(|source| ClientError::SshProtocol {
-                            context: "SSH rx",
-                            source,
-                        })?;
-                    if out_n > 0 {
-                        let mut clean = [0u8; 4096];
-                        let clean_n = sanitize_terminal_output(&shell_out[..out_n], &mut clean);
-                        let _ = stdout.write_all(&clean[..clean_n]);
-                        let _ = stdout.flush();
-                    }
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
-                {
-                    break;
-                }
-                Err(e) => return Err(ClientError::io("tcp read", e)),
+            let taken =
+                client
+                    .send_shell_input(rest)
+                    .map_err(|source| ClientError::SshProtocol {
+                        context: "send shell input",
+                        source,
+                    })?;
+            rest = rest.get(taken..).unwrap_or_default();
+            flush_client_tx(client, stream)?;
+            if rest.is_empty() {
+                break;
+            }
+            if Instant::now() >= stall_deadline {
+                return Err(ClientError::ServerStalled);
+            }
+            if pump_server_output(client, stream, cookie, sign_rnd)? == ServerRead::Closed {
+                return Ok(());
+            }
+        }
+        loop {
+            match pump_server_output(client, stream, cookie, sign_rnd)? {
+                ServerRead::Data => {}
+                ServerRead::Idle => break,
+                ServerRead::Closed => return Ok(()),
             }
         }
     }

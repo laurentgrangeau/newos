@@ -342,6 +342,9 @@ fn forward_shell_input(input: &[u8]) {
     }
 }
 
+/// Times `ssh-pd` yields for the next shell output chunk before returning to its session loop.
+const SHELL_OUTPUT_EMPTY_POLLS: u32 = 4;
+
 fn drain_shell_output(server: &mut SshServer, staged: &mut StagedBytes<256>) {
     if !server.is_shell_open() {
         staged.clear();
@@ -352,12 +355,21 @@ fn drain_shell_output(server: &mut SshServer, staged: &mut StagedBytes<256>) {
     // a slow client pushes back on the shell instead of losing output.
     staged.refill(|buf| {
         let mut len = 0usize;
+        let mut empty_polls = 0u32;
         while len + log_ipc::MAX_CHUNK_BYTES <= buf.len() {
             match newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_OUT_EP) {
                 Ok((_badge, word)) => {
                     let (bytes, n) = log_ipc::decode_chunk(word);
                     buf[len..len + n].copy_from_slice(&bytes[..n]);
                     len += n;
+                    empty_polls = 0;
+                }
+                // The endpoint holds one chunk at a time. While the shell is in the middle
+                // of a write, let it run to queue the next chunk instead of returning to
+                // the session loop with a few bytes.
+                Err(_) if len > 0 && empty_polls < SHELL_OUTPUT_EMPTY_POLLS => {
+                    empty_polls += 1;
+                    let _ = newos_user_rt::yield_now();
                 }
                 Err(_) => break,
             }

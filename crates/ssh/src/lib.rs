@@ -6,6 +6,8 @@
 //! (`…@newos`). It offers no standard algorithm and does not interoperate with any `SSHv2`
 //! implementation.
 //!
+//! There is no rekeying: a session ends once one direction has carried `2^31` packets.
+//!
 //! Enforces a single NIST Level 5 post-quantum cryptographic suite:
 //! - **KEX:** `mlkem1024-sha3-512@newos` (NIST FIPS 203 **ML-KEM-1024** + `SHA3-512`)
 //! - **Host & User Auth:** `mldsa87@newos` (NIST FIPS 204 **ML-DSA-87**, hedged, domain-separated)
@@ -101,6 +103,8 @@ pub enum SshError {
     VaultError,
     Disconnected,
     HostKeyMismatch,
+    WindowExceeded,
+    KeyLifetimeExceeded,
 }
 
 impl core::fmt::Display for SshError {
@@ -117,6 +121,8 @@ impl core::fmt::Display for SshError {
             Self::VaultError => "key vault operation failed",
             Self::Disconnected => "SSH peer disconnected",
             Self::HostKeyMismatch => "server host key does not match the pinned fingerprint",
+            Self::WindowExceeded => "peer sent more channel data than it was allowed",
+            Self::KeyLifetimeExceeded => "packet limit of the session keys reached",
         };
         f.write_str(msg)
     }
@@ -128,6 +134,94 @@ impl core::error::Error for SshError {}
 /// (and by direct in-process `KeyVault` in host unit/E2E tests).
 /// Shell bytes carried per `CHANNEL_DATA` packet.
 const SHELL_DATA_CHUNK: usize = 960;
+/// Transmit-buffer space shell data never takes, so a `WINDOW_ADJUST` or a channel reply can
+/// still be queued while the buffer is full of shell data.
+const TX_CONTROL_RESERVE: usize = 128;
+/// Receive window announced for the session channel, in bytes (RFC 4254 section 5.2).
+const CHANNEL_WINDOW: u32 = 65_536;
+/// Largest `CHANNEL_DATA` payload accepted from the peer.
+const CHANNEL_MAX_PACKET: u32 = 1_024;
+/// Identifier each side gives its end of the one session channel.
+const LOCAL_CHANNEL_ID: u32 = 0;
+/// Packets one direction may carry under one set of keys. There is no rekeying: a session
+/// that reaches the limit ends, long before the 64-bit packet counter could repeat a nonce.
+const MAX_PACKETS_PER_KEY: u64 = 1 << 31;
+
+/// Flow-control state of the session channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelWindows {
+    /// Bytes the peer may still send.
+    recv: u32,
+    /// Bytes that may still be sent to the peer.
+    send: u32,
+    /// Largest data payload the peer accepts, capped at [`SHELL_DATA_CHUNK`].
+    send_max: usize,
+}
+
+impl ChannelWindows {
+    /// No channel is open: nothing may flow in either direction.
+    const fn closed() -> Self {
+        Self {
+            recv: 0,
+            send: 0,
+            send_max: 0,
+        }
+    }
+
+    /// State after a channel open, from the window and packet size the peer announced.
+    fn open(peer_window: u32, peer_max_packet: u32) -> Result<Self, SshError> {
+        if peer_max_packet == 0 {
+            return Err(SshError::MalformedPacket);
+        }
+        let send_max = usize::try_from(peer_max_packet)
+            .unwrap_or(SHELL_DATA_CHUNK)
+            .min(SHELL_DATA_CHUNK);
+        Ok(Self {
+            recv: CHANNEL_WINDOW,
+            send: peer_window,
+            send_max,
+        })
+    }
+
+    /// Account for `len` received data bytes. Returns the number of bytes to hand back to
+    /// the peer with a `WINDOW_ADJUST` once less than half the window is left.
+    fn receive(&mut self, len: usize) -> Result<Option<u32>, SshError> {
+        let len = u32::try_from(len).map_err(|_| SshError::WindowExceeded)?;
+        if len > CHANNEL_MAX_PACKET {
+            return Err(SshError::WindowExceeded);
+        }
+        self.recv = self.recv.checked_sub(len).ok_or(SshError::WindowExceeded)?;
+        if self.recv < CHANNEL_WINDOW / 2 {
+            let add = CHANNEL_WINDOW - self.recv;
+            self.recv = CHANNEL_WINDOW;
+            Ok(Some(add))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The peer granted `add` more bytes.
+    fn adjust(&mut self, add: u32) -> Result<(), SshError> {
+        self.send = self
+            .send
+            .checked_add(add)
+            .ok_or(SshError::MalformedPacket)?;
+        Ok(())
+    }
+
+    /// How many of `want` bytes fit in the next data packet.
+    fn sendable(&self, want: usize) -> usize {
+        want.min(self.send_max)
+            .min(usize::try_from(self.send).unwrap_or(usize::MAX))
+    }
+
+    /// `len` data bytes were queued for the peer.
+    fn sent(&mut self, len: usize) {
+        self.send = self
+            .send
+            .saturating_sub(u32::try_from(len).unwrap_or(u32::MAX));
+    }
+}
 /// Upper bound on the bytes a `CHANNEL_DATA` packet adds around its data: message type,
 /// channel id and string length (9), packet length and padding length (5), padding (at most
 /// 19) and the authentication tag (16).
@@ -265,6 +359,9 @@ fn encode_packet(
     seq: &mut u64,
     out: &mut [u8],
 ) -> Result<usize, SshError> {
+    if cipher.is_some() && *seq >= MAX_PACKETS_PER_KEY {
+        return Err(SshError::KeyLifetimeExceeded);
+    }
     let align = 8usize;
     let unpadded = if cipher.is_some() {
         1 + payload.len()
@@ -419,6 +516,7 @@ pub struct SshServer {
     session_id: Option<[u8; 64]>,
     auth_attempts: u8,
     peer_channel_id: u32,
+    windows: ChannelWindows,
 }
 
 impl core::fmt::Debug for SshServer {
@@ -492,6 +590,7 @@ impl SshServer {
             session_id: None,
             auth_attempts: 0,
             peer_channel_id: 0,
+            windows: ChannelWindows::closed(),
         };
         s.queue_raw_tx(SSH_BANNER);
         s
@@ -525,6 +624,7 @@ impl SshServer {
         self.tx_seq = 0;
         self.auth_attempts = 0;
         self.peer_channel_id = 0;
+        self.windows = ChannelWindows::closed();
         self.queue_raw_tx(SSH_BANNER);
     }
 
@@ -590,24 +690,41 @@ impl SshServer {
         }
         let mut accepted = 0;
         let mut body = [0u8; 1024];
-        for chunk in data.chunks(SHELL_DATA_CHUNK) {
+        while accepted < data.len() {
+            // Never more than the peer's window and packet size allow.
+            let take = self.windows.sendable(data.len() - accepted);
+            if take == 0 {
+                break;
+            }
             // Take a chunk only if its whole packet fits in the transmit buffer. What does
             // not fit stays with the caller, which offers it again once the peer has read
             // more; nothing is half-queued or dropped.
             let pending = self.tx_len - self.tx_off;
             let free = self.tx_buf.len() - pending;
-            if free < chunk.len() + SHELL_PACKET_OVERHEAD {
+            if free < take + SHELL_PACKET_OVERHEAD + TX_CONTROL_RESERVE {
                 break;
             }
             let mut w = WireWriter::new(&mut body);
             w.write_u8(MSG_CHANNEL_DATA)?;
             w.write_u32(self.peer_channel_id)?;
-            w.write_string(chunk)?;
+            w.write_string(&data[accepted..accepted + take])?;
             let len = w.len();
             self.send_packet(&body[..len])?;
-            accepted += chunk.len();
+            self.windows.sent(take);
+            accepted += take;
         }
         Ok(accepted)
+    }
+
+    /// Hand `add` bytes of receive window back to the peer.
+    fn send_window_adjust(&mut self, add: u32) -> Result<(), SshError> {
+        let mut pkt = [0u8; 16];
+        let mut w = WireWriter::new(&mut pkt);
+        w.write_u8(MSG_CHANNEL_WINDOW_ADJUST)?;
+        w.write_u32(self.peer_channel_id)?;
+        w.write_u32(add)?;
+        let len = w.len();
+        self.send_packet(&pkt[..len])
     }
 
     /// Feed incoming TCP bytes from `newos-net-pd`. Any decrypted interactive shell input
@@ -704,6 +821,9 @@ impl SshServer {
             self.rx_buf[2],
             self.rx_buf[3],
         ];
+        if self.rx_cipher.is_some() && self.rx_seq >= MAX_PACKETS_PER_KEY {
+            return Err(SshError::KeyLifetimeExceeded);
+        }
         let packet_len = match &self.rx_cipher {
             Some(c) => c.decrypt_length(self.rx_seq, enc_len) as usize,
             None => u32::from_be_bytes(enc_len) as usize,
@@ -808,18 +928,35 @@ impl SshServer {
             (ServerState::ShellOpen, MSG_CHANNEL_DATA) => {
                 let mut r = WireReader::new(payload);
                 let _ = r.read_u8()?;
-                let _recipient = r.read_u32()?;
+                let recipient = r.read_u32()?;
                 let data = r.read_string()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
                 // Never silently truncate channel data: if it does not fit the caller's
                 // buffer the stream would be corrupted, so fail the session instead.
                 let take = data.len();
                 if take > shell_out.len() {
                     return Err(SshError::PacketTooLarge);
                 }
+                let adjust = self.windows.receive(take)?;
                 shell_out[..take].copy_from_slice(data);
+                if let Some(add) = adjust {
+                    self.send_window_adjust(add)?;
+                }
                 Ok(take)
             }
-            (ServerState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => Ok(0),
+            (ServerState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => {
+                let mut r = WireReader::new(payload);
+                let _ = r.read_u8()?;
+                let recipient = r.read_u32()?;
+                let add = r.read_u32()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                self.windows.adjust(add)?;
+                Ok(0)
+            }
             (_, MSG_CHANNEL_EOF | MSG_CHANNEL_CLOSE | MSG_DISCONNECT) => {
                 vault.close_session();
                 Err(SshError::Disconnected)
@@ -971,8 +1108,8 @@ impl SshServer {
         let _ = r.read_u8()?;
         let ch_type = r.read_str()?;
         let sender_ch = r.read_u32()?;
-        let _init_win = r.read_u32()?;
-        let _max_pkt = r.read_u32()?;
+        let init_win = r.read_u32()?;
+        let max_pkt = r.read_u32()?;
         if ch_type != "session" {
             let mut fail = [0u8; 64];
             let mut w = WireWriter::new(&mut fail);
@@ -985,14 +1122,15 @@ impl SshServer {
             self.send_packet(&fail[..len])?;
             return Err(SshError::DisallowedRequest);
         }
+        self.windows = ChannelWindows::open(init_win, max_pkt)?;
         self.peer_channel_id = sender_ch;
         let mut conf = [0u8; 32];
         let mut w = WireWriter::new(&mut conf);
         w.write_u8(MSG_CHANNEL_OPEN_CONFIRMATION)?;
         w.write_u32(sender_ch)?;
-        w.write_u32(0)?; // local channel id 0
-        w.write_u32(65_536)?; // initial window
-        w.write_u32(1_024)?; // max packet
+        w.write_u32(LOCAL_CHANNEL_ID)?;
+        w.write_u32(CHANNEL_WINDOW)?;
+        w.write_u32(CHANNEL_MAX_PACKET)?;
         let len = w.len();
         self.send_packet(&conf[..len])?;
         Ok(0)
@@ -1093,6 +1231,8 @@ pub struct SshClient {
     username_len: usize,
     user_sk: SigningKey<MlDsa87>,
     user_pk: [u8; MLDSA87_PK_BYTES],
+    peer_channel_id: u32,
+    windows: ChannelWindows,
 }
 
 impl core::fmt::Debug for SshClient {
@@ -1226,6 +1366,8 @@ impl SshClient {
             username_len: ulen,
             user_sk,
             user_pk: user_public_key,
+            peer_channel_id: 0,
+            windows: ChannelWindows::closed(),
         };
         c.queue_raw_tx(SSH_BANNER);
         c
@@ -1282,21 +1424,49 @@ impl SshClient {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::PacketTooLarge`] if the internal transmit buffer has insufficient space.
-    pub fn send_shell_input(&mut self, data: &[u8]) -> Result<(), SshError> {
+    /// Returns the number of bytes queued. Bytes beyond the server's receive window or the
+    /// transmit buffer are not taken: offer them again after more input from the server has
+    /// been fed in.
+    ///
+    /// Returns an [`SshError`] if a packet cannot be encoded.
+    pub fn send_shell_input(&mut self, data: &[u8]) -> Result<usize, SshError> {
         if self.state != ClientState::ShellOpen || data.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut accepted = 0;
         let mut body = [0u8; 1024];
-        for chunk in data.chunks(960) {
+        while accepted < data.len() {
+            // Never more than the server's window and packet size allow.
+            let take = self.windows.sendable(data.len() - accepted);
+            if take == 0 {
+                break;
+            }
+            let pending = self.tx_len - self.tx_off;
+            let free = self.tx_buf.len() - pending;
+            if free < take + SHELL_PACKET_OVERHEAD + TX_CONTROL_RESERVE {
+                break;
+            }
             let mut w = WireWriter::new(&mut body);
             w.write_u8(MSG_CHANNEL_DATA)?;
-            w.write_u32(0)?;
-            w.write_string(chunk)?;
+            w.write_u32(self.peer_channel_id)?;
+            w.write_string(&data[accepted..accepted + take])?;
             let len = w.len();
             self.send_packet(&body[..len])?;
+            self.windows.sent(take);
+            accepted += take;
         }
-        Ok(())
+        Ok(accepted)
+    }
+
+    /// Hand `add` bytes of receive window back to the peer.
+    fn send_window_adjust(&mut self, add: u32) -> Result<(), SshError> {
+        let mut pkt = [0u8; 16];
+        let mut w = WireWriter::new(&mut pkt);
+        w.write_u8(MSG_CHANNEL_WINDOW_ADJUST)?;
+        w.write_u32(self.peer_channel_id)?;
+        w.write_u32(add)?;
+        let len = w.len();
+        self.send_packet(&pkt[..len])
     }
 
     /// Feed incoming TCP bytes from the SSH server. Any decrypted shell output is written into
@@ -1363,6 +1533,9 @@ impl SshClient {
                     self.rx_buf[2],
                     self.rx_buf[3],
                 ];
+                if self.rx_cipher.is_some() && self.rx_seq >= MAX_PACKETS_PER_KEY {
+                    return Err(SshError::KeyLifetimeExceeded);
+                }
                 let packet_len = match &self.rx_cipher {
                     Some(c) => c.decrypt_length(self.rx_seq, enc_len) as usize,
                     None => u32::from_be_bytes(enc_len) as usize,
@@ -1459,9 +1632,9 @@ impl SshClient {
                 let mut w = WireWriter::new(&mut open);
                 w.write_u8(MSG_CHANNEL_OPEN)?;
                 w.write_str("session")?;
-                w.write_u32(0)?;
-                w.write_u32(65_536)?;
-                w.write_u32(1_024)?;
+                w.write_u32(LOCAL_CHANNEL_ID)?;
+                w.write_u32(CHANNEL_WINDOW)?;
+                w.write_u32(CHANNEL_MAX_PACKET)?;
                 let len = w.len();
                 self.send_packet(&open[..len])?;
                 self.state = ClientState::AwaitChannelOpen;
@@ -1469,10 +1642,21 @@ impl SshClient {
             }
             (ClientState::AwaitUserAuth, MSG_USERAUTH_FAILURE) => Err(SshError::AuthFailed),
             (ClientState::AwaitChannelOpen, MSG_CHANNEL_OPEN_CONFIRMATION) => {
+                let mut r = WireReader::new(payload);
+                let _ = r.read_u8()?;
+                let recipient = r.read_u32()?;
+                let server_channel = r.read_u32()?;
+                let window = r.read_u32()?;
+                let max_packet = r.read_u32()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                self.peer_channel_id = server_channel;
+                self.windows = ChannelWindows::open(window, max_packet)?;
                 let mut sh = [0u8; 32];
                 let mut w = WireWriter::new(&mut sh);
                 w.write_u8(MSG_CHANNEL_REQUEST)?;
-                w.write_u32(0)?;
+                w.write_u32(self.peer_channel_id)?;
                 w.write_str("shell")?;
                 w.write_bool(true)?;
                 let len = w.len();
@@ -1487,16 +1671,34 @@ impl SshClient {
             (ClientState::ShellOpen, MSG_CHANNEL_DATA) => {
                 let mut r = WireReader::new(payload);
                 let _ = r.read_u8()?;
-                let _rec = r.read_u32()?;
+                let recipient = r.read_u32()?;
                 let data = r.read_string()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
                 // Never silently truncate channel data: if it does not fit the caller's
                 // buffer the stream would be corrupted, so fail the session instead.
                 let take = data.len();
                 if take > shell_out.len() {
                     return Err(SshError::PacketTooLarge);
                 }
+                let adjust = self.windows.receive(take)?;
                 shell_out[..take].copy_from_slice(data);
+                if let Some(add) = adjust {
+                    self.send_window_adjust(add)?;
+                }
                 Ok(take)
+            }
+            (ClientState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => {
+                let mut r = WireReader::new(payload);
+                let _ = r.read_u8()?;
+                let recipient = r.read_u32()?;
+                let add = r.read_u32()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                self.windows.adjust(add)?;
+                Ok(0)
             }
             (_, MSG_CHANNEL_EOF | MSG_CHANNEL_CLOSE | MSG_DISCONNECT) => {
                 Err(SshError::Disconnected)
@@ -1870,6 +2072,245 @@ mod tests {
         (server, vault, client)
     }
 
+    /// Move everything the client has queued to the server; returns the shell bytes delivered.
+    fn deliver_to_server(
+        client: &mut SshClient,
+        server: &mut SshServer,
+        vault: &mut MockVault,
+        sink: &mut [u8],
+    ) -> Result<usize, SshError> {
+        let mut wire = [0u8; 2048];
+        let mut total = 0;
+        while !client.pending_tx().is_empty() {
+            let n = client.pending_tx().len().min(wire.len());
+            wire[..n].copy_from_slice(&client.pending_tx()[..n]);
+            client.consume_tx(n);
+            total += server.feed_rx(&wire[..n], vault, &mut sink[total..])?;
+        }
+        Ok(total)
+    }
+
+    /// Move everything the server has queued to the client; returns the shell bytes delivered.
+    fn deliver_to_client(
+        server: &mut SshServer,
+        client: &mut SshClient,
+        sink: &mut [u8],
+    ) -> Result<usize, SshError> {
+        let mut wire = [0u8; 2048];
+        let mut total = 0;
+        while !server.pending_tx().is_empty() {
+            let n = server.pending_tx().len().min(wire.len());
+            wire[..n].copy_from_slice(&server.pending_tx()[..n]);
+            server.consume_tx(n);
+            total += client.feed_rx(&wire[..n], [0; 16], [0; 32], &mut sink[total..])?;
+        }
+        Ok(total)
+    }
+
+    #[test]
+    fn shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust() {
+        on_large_stack(shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust_body);
+    }
+
+    fn shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust_body() {
+        const TOTAL: usize = 200_000;
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let mut source = [0u8; TOTAL];
+        for (i, b) in source.iter_mut().enumerate() {
+            *b = (i * 13 + 5).to_le_bytes()[0];
+        }
+        let mut received = [0u8; TOTAL];
+        let mut received_len = 0usize;
+        let mut c_sink = [0u8; 4096];
+        let mut offered = 0usize;
+        let mut stalls = 0usize;
+        // The client's packets reach the server, but nothing from the server reaches the
+        // client: the client must stop by itself once the announced window is used up.
+        loop {
+            let accepted = client.send_shell_input(&source[offered..]).unwrap();
+            offered += accepted;
+            let got = {
+                // Withhold the server's replies by parking them in the server's buffer.
+                let mut wire = [0u8; 2048];
+                let mut total = 0;
+                while !client.pending_tx().is_empty() {
+                    let n = client.pending_tx().len().min(wire.len());
+                    wire[..n].copy_from_slice(&client.pending_tx()[..n]);
+                    client.consume_tx(n);
+                    total += server
+                        .feed_rx(
+                            &wire[..n],
+                            &mut vault,
+                            &mut received[received_len + total..],
+                        )
+                        .unwrap();
+                }
+                total
+            };
+            received_len += got;
+            if accepted == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            offered,
+            usize::try_from(CHANNEL_WINDOW).unwrap(),
+            "the client must send exactly the window the server announced"
+        );
+        // Now let the server's window adjustments through and finish the transfer.
+        while offered < source.len() {
+            let n = deliver_to_client(&mut server, &mut client, &mut c_sink).unwrap();
+            assert_eq!(n, 0, "the server sent no shell output");
+            let accepted = client.send_shell_input(&source[offered..]).unwrap();
+            if accepted == 0 {
+                stalls += 1;
+                assert!(stalls < 8, "the client never regained window");
+            }
+            offered += accepted;
+            received_len += deliver_to_server(
+                &mut client,
+                &mut server,
+                &mut vault,
+                &mut received[received_len..],
+            )
+            .unwrap();
+        }
+        assert_eq!(received_len, TOTAL);
+        assert!(
+            received == source,
+            "shell input arrived altered or out of order"
+        );
+    }
+
+    #[test]
+    fn shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust() {
+        on_large_stack(shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust_body);
+    }
+
+    fn shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust_body() {
+        const TOTAL: usize = 200_000;
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let mut source = [0u8; TOTAL];
+        for (i, b) in source.iter_mut().enumerate() {
+            *b = (i * 29 + 3).to_le_bytes()[0];
+        }
+        let mut received = [0u8; TOTAL];
+        let mut received_len = 0usize;
+        let mut s_sink = [0u8; 64];
+        let mut offered = 0usize;
+        // The client reads everything but its window adjustments never reach the server.
+        loop {
+            let accepted = server.send_shell_output(&source[offered..]).unwrap();
+            offered += accepted;
+            received_len +=
+                deliver_to_client(&mut server, &mut client, &mut received[received_len..]).unwrap();
+            if accepted == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            offered,
+            usize::try_from(CHANNEL_WINDOW).unwrap(),
+            "the server must send exactly the window the client announced"
+        );
+        let mut stalls = 0usize;
+        while offered < source.len() {
+            let n = deliver_to_server(&mut client, &mut server, &mut vault, &mut s_sink).unwrap();
+            assert_eq!(n, 0, "the client sent no shell input");
+            let accepted = server.send_shell_output(&source[offered..]).unwrap();
+            if accepted == 0 {
+                stalls += 1;
+                assert!(stalls < 8, "the server never regained window");
+            }
+            offered += accepted;
+            received_len +=
+                deliver_to_client(&mut server, &mut client, &mut received[received_len..]).unwrap();
+        }
+        assert_eq!(received_len, TOTAL);
+        assert!(
+            received == source,
+            "shell output arrived altered or out of order"
+        );
+    }
+
+    #[test]
+    fn channel_data_for_another_channel_or_beyond_the_packet_limit_ends_the_session() {
+        on_large_stack(channel_data_for_another_channel_or_beyond_the_packet_limit_body);
+    }
+
+    fn channel_data_for_another_channel_or_beyond_the_packet_limit_body() {
+        let mut sink = [0u8; 4096];
+        // Data addressed to a channel the server never opened.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        client.peer_channel_id = 7;
+        assert_eq!(client.send_shell_input(b"ls\n"), Ok(3));
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Err(SshError::DisallowedRequest)
+        );
+
+        // A data packet larger than the size the server announced.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let oversized = [b'x'; 1_025];
+        let mut body = [0u8; 1_100];
+        let mut w = WireWriter::new(&mut body);
+        w.write_u8(MSG_CHANNEL_DATA).unwrap();
+        w.write_u32(LOCAL_CHANNEL_ID).unwrap();
+        w.write_string(&oversized).unwrap();
+        let len = w.len();
+        client.send_packet(&body[..len]).unwrap();
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Err(SshError::WindowExceeded)
+        );
+
+        // A window adjustment that would overflow the counter.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let mut pkt = [0u8; 16];
+        let mut w = WireWriter::new(&mut pkt);
+        w.write_u8(MSG_CHANNEL_WINDOW_ADJUST).unwrap();
+        w.write_u32(LOCAL_CHANNEL_ID).unwrap();
+        w.write_u32(u32::MAX).unwrap();
+        let len = w.len();
+        client.send_packet(&pkt[..len]).unwrap();
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Err(SshError::MalformedPacket)
+        );
+    }
+
+    #[test]
+    fn a_session_ends_when_its_keys_have_carried_their_packet_limit() {
+        on_large_stack(a_session_ends_when_its_keys_have_carried_their_packet_limit_body);
+    }
+
+    fn a_session_ends_when_its_keys_have_carried_their_packet_limit_body() {
+        let mut sink = [0u8; 256];
+        // Sending side: the last allowed packet goes out, the next one does not.
+        let (mut server, _vault, _client) = open_shell_pair();
+        server.tx_seq = MAX_PACKETS_PER_KEY - 1;
+        assert_eq!(server.send_shell_output(b"a"), Ok(1));
+        assert_eq!(
+            server.send_shell_output(b"b"),
+            Err(SshError::KeyLifetimeExceeded)
+        );
+
+        // Receiving side: a packet numbered past the limit is refused before decryption.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        client.tx_seq = MAX_PACKETS_PER_KEY - 1;
+        server.rx_seq = MAX_PACKETS_PER_KEY - 1;
+        assert_eq!(client.send_shell_input(b"a"), Ok(1));
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Ok(1)
+        );
+        server.rx_seq = MAX_PACKETS_PER_KEY;
+        assert_eq!(
+            server.feed_rx(&[0u8; 64], &mut vault, &mut sink),
+            Err(SshError::KeyLifetimeExceeded)
+        );
+    }
+
     #[test]
     fn shell_output_beyond_the_transmit_buffer_is_held_back_not_lost() {
         on_large_stack(shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body);
@@ -2154,7 +2595,7 @@ mod tests {
         assert_eq!(server.send_shell_output(b"hi"), Ok(0));
         assert_eq!(server.pending_tx().len(), s_tx_before);
         let c_tx_before = client.pending_tx().len();
-        assert_eq!(client.send_shell_input(b"hi"), Ok(()));
+        assert_eq!(client.send_shell_input(b"hi"), Ok(0));
         assert_eq!(client.pending_tx().len(), c_tx_before);
     }
 

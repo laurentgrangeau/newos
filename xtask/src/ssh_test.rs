@@ -26,11 +26,15 @@ const SHELL_INPUT: &str = "sys\nhelp\n";
 /// What the client prints when the server's key is not the pinned one.
 const HOST_KEY_MISMATCH: &str = "HOST KEY FINGERPRINT MISMATCH";
 
-/// Commands sent back to back in the long-session scenario.
-const BURST_COMMANDS: usize = 30;
+/// Commands sent back to back in the long-session scenario. Their output is larger than the
+/// 64 KiB channel window, so the session only completes if window adjustments flow.
+const BURST_COMMANDS: usize = 150;
+
+/// Channel receive window the client announces; the burst output must exceed it.
+const CHANNEL_WINDOW_BYTES: usize = 65_536;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(240);
 const CONNECT_ATTEMPTS: usize = 20;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(3);
 
@@ -358,6 +362,7 @@ pub fn run(
     println!("[ssh-test] second authorized login after refused sessions: OK");
 
     // 5. A longer session: many commands back to back, and every reply must arrive whole.
+    //    The output exceeds one channel window, so it also needs working window adjustments.
     let burst_input = "help\n".repeat(BURST_COMMANDS);
     let burst = run_client(
         client,
@@ -372,6 +377,12 @@ pub fn run(
     if !burst.exited_ok || complete_replies != BURST_COMMANDS {
         return Err(XtaskError::Qemu(format!(
             "ssh-test (burst): {complete_replies} of {BURST_COMMANDS} `help` replies arrived complete ({} bytes received)",
+            burst.stdout.len()
+        )));
+    }
+    if burst.stdout.len() <= CHANNEL_WINDOW_BYTES {
+        return Err(XtaskError::Qemu(format!(
+            "ssh-test (burst): {} bytes of output do not exceed the {CHANNEL_WINDOW_BYTES}-byte channel window",
             burst.stdout.len()
         )));
     }
