@@ -106,10 +106,13 @@ impl StandaloneShellHost {
         }
     }
 
-    /// Send one shell-output chunk to `ssh-pd`, waiting briefly while the one-message
-    /// endpoint is busy. Returns `false` if `ssh-pd` did not take it in time.
+    /// Send one shell-output chunk to `ssh-pd`, waiting while the one-message endpoint is
+    /// busy. `ssh-pd` stops taking chunks while the SSH client is not reading, so this is
+    /// where a slow client holds the shell back; it gives up after about two seconds so a
+    /// client that has stopped reading altogether cannot stall the shell indefinitely.
+    /// Returns `false` if `ssh-pd` did not take the chunk in time.
     fn send_ssh_output_chunk(word: u64) -> bool {
-        for _ in 0..256 {
+        for _ in 0..2_000 {
             match newos_user_rt::ipc_send(CapId::BOOTSTRAP_SSH_OUT_EP, word) {
                 Ok(()) => return true,
                 Err(SysError::WouldBlock) => {

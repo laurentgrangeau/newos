@@ -23,6 +23,9 @@ const SYS_LINE_PREFIX: &str = "NewOS ";
 /// Commands sent in each authorized session.
 const SHELL_INPUT: &str = "sys\nhelp\n";
 
+/// Commands sent back to back in the long-session scenario.
+const BURST_COMMANDS: usize = 30;
+
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_ATTEMPTS: usize = 20;
@@ -335,6 +338,29 @@ pub fn run(
     //    is complete (nothing left over from the earlier sessions corrupts it).
     authorized_session(client, keys, &fingerprint, port, work, "relogin", 3)?;
     println!("[ssh-test] second authorized login after refused sessions: OK");
+
+    // 5. A longer session: many commands back to back, and every reply must arrive whole.
+    let burst_input = "help\n".repeat(BURST_COMMANDS);
+    let burst = run_client(
+        client,
+        &keys.authorized,
+        &fingerprint,
+        port,
+        &burst_input,
+        work,
+        "burst",
+    )?;
+    let complete_replies = burst.stdout.matches(HELP_LAST_LINE).count();
+    if !burst.exited_ok || complete_replies != BURST_COMMANDS {
+        return Err(XtaskError::Qemu(format!(
+            "ssh-test (burst): {complete_replies} of {BURST_COMMANDS} `help` replies arrived complete ({} bytes received)",
+            burst.stdout.len()
+        )));
+    }
+    println!(
+        "[ssh-test] {BURST_COMMANDS} commands in one session, {} bytes of output, all complete: OK",
+        burst.stdout.len()
+    );
 
     if let Some(marker) = guest_crash_marker(&read_serial(&serial_path)) {
         return Err(XtaskError::Qemu(format!(

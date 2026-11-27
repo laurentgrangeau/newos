@@ -16,6 +16,7 @@
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use newos_abi::key_ipc::{MLDSA87_PK_BYTES, MLDSA87_SIG_BYTES};
+use newos_abi::ring::StagedBytes;
 use newos_abi::{CapId, SysError, key_ipc, log_ipc, net_ipc};
 use newos_ssh_proto::{KexSignature, KeyVaultClient, SshError, SshServer};
 use newos_user_rt::IpcLogConsole;
@@ -341,27 +342,30 @@ fn forward_shell_input(input: &[u8]) {
     }
 }
 
-fn drain_shell_output(server: &mut SshServer) {
+fn drain_shell_output(server: &mut SshServer, staged: &mut StagedBytes<256>) {
     if !server.is_shell_open() {
+        staged.clear();
         return;
     }
-    let mut sh_out = [0u8; 256];
-    let mut sh_len = 0usize;
-    while sh_len + log_ipc::MAX_CHUNK_BYTES <= sh_out.len() {
-        match newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_OUT_EP) {
-            Ok((_badge, word)) => {
-                let (bytes, raw_n) = log_ipc::decode_chunk(word);
-                let n = raw_n.min(sh_out.len().saturating_sub(sh_len));
-                if n > 0 {
-                    sh_out[sh_len..sh_len + n].copy_from_slice(&bytes[..n]);
-                    sh_len += n;
+    // Shell output already taken from the endpoint stays staged until the SSH transport has
+    // room for it. More is taken from the endpoint only once the staged bytes are gone, so
+    // a slow client pushes back on the shell instead of losing output.
+    staged.refill(|buf| {
+        let mut len = 0usize;
+        while len + log_ipc::MAX_CHUNK_BYTES <= buf.len() {
+            match newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_OUT_EP) {
+                Ok((_badge, word)) => {
+                    let (bytes, n) = log_ipc::decode_chunk(word);
+                    buf[len..len + n].copy_from_slice(&bytes[..n]);
+                    len += n;
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
-    }
-    if sh_len > 0 {
-        let _ = server.send_shell_output(&sh_out[..sh_len]);
+        len
+    });
+    if let Ok(accepted) = server.send_shell_output(staged.pending()) {
+        staged.consume(accepted);
     }
 }
 
@@ -401,6 +405,7 @@ fn main() -> ! {
     let freq_hz = newos_user_rt::timer_freq_hz();
     let cycles_per_ms = (freq_hz / 1_000).max(1);
     let mut shell_in = [0u8; 1024];
+    let mut staged_shell_out = StagedBytes::<256>::new();
 
     loop {
         let now_ms = newos_user_rt::read_cycles().unwrap_or(0) / cycles_per_ms;
@@ -475,7 +480,7 @@ fn main() -> ! {
         }
 
         // 3. Drain shell output from `newos-supervisor-pd` when an authenticated shell is open
-        drain_shell_output(&mut server);
+        drain_shell_output(&mut server, &mut staged_shell_out);
 
         if wait_for_peer_reset() {
             reset_session(&mut vault, &mut server, &mut session, net_ssh_ring);

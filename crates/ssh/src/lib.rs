@@ -120,6 +120,13 @@ impl core::error::Error for SshError {}
 
 /// Abstract cryptographic vault interface implemented by `newos-ssh-pd` over `BOOTSTRAP_KEY_EP`
 /// (and by direct in-process `KeyVault` in host unit/E2E tests).
+/// Shell bytes carried per `CHANNEL_DATA` packet.
+const SHELL_DATA_CHUNK: usize = 960;
+/// Upper bound on the bytes a `CHANNEL_DATA` packet adds around its data: message type,
+/// channel id and string length (9), packet length and padding length (5), padding (at most
+/// 19) and the authentication tag (16).
+const SHELL_PACKET_OVERHEAD: usize = 64;
+
 /// A host signature over one key exchange, with the vault nonce it is bound to.
 #[derive(Clone)]
 pub struct KexSignature {
@@ -571,20 +578,30 @@ impl SshServer {
     /// # Errors
     ///
     /// Returns [`SshError::PacketTooLarge`] if the internal transmit buffer has insufficient space.
-    pub fn send_shell_output(&mut self, data: &[u8]) -> Result<(), SshError> {
+    pub fn send_shell_output(&mut self, data: &[u8]) -> Result<usize, SshError> {
         if self.state != ServerState::ShellOpen || data.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut accepted = 0;
         let mut body = [0u8; 1024];
-        for chunk in data.chunks(960) {
+        for chunk in data.chunks(SHELL_DATA_CHUNK) {
+            // Take a chunk only if its whole packet fits in the transmit buffer. What does
+            // not fit stays with the caller, which offers it again once the peer has read
+            // more; nothing is half-queued or dropped.
+            let pending = self.tx_len - self.tx_off;
+            let free = self.tx_buf.len() - pending;
+            if free < chunk.len() + SHELL_PACKET_OVERHEAD {
+                break;
+            }
             let mut w = WireWriter::new(&mut body);
             w.write_u8(MSG_CHANNEL_DATA)?;
             w.write_u32(self.peer_channel_id)?;
             w.write_string(chunk)?;
             let len = w.len();
             self.send_packet(&body[..len])?;
+            accepted += chunk.len();
         }
-        Ok(())
+        Ok(accepted)
     }
 
     /// Feed incoming TCP bytes from `newos-net-pd`. Any decrypted interactive shell input
@@ -787,8 +804,13 @@ impl SshServer {
                 let _ = r.read_u8()?;
                 let _recipient = r.read_u32()?;
                 let data = r.read_string()?;
-                let take = data.len().min(shell_out.len());
-                shell_out[..take].copy_from_slice(&data[..take]);
+                // Never silently truncate channel data: if it does not fit the caller's
+                // buffer the stream would be corrupted, so fail the session instead.
+                let take = data.len();
+                if take > shell_out.len() {
+                    return Err(SshError::PacketTooLarge);
+                }
+                shell_out[..take].copy_from_slice(data);
                 Ok(take)
             }
             (ServerState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => Ok(0),
@@ -1460,8 +1482,13 @@ impl SshClient {
                 let _ = r.read_u8()?;
                 let _rec = r.read_u32()?;
                 let data = r.read_string()?;
-                let take = data.len().min(shell_out.len());
-                shell_out[..take].copy_from_slice(&data[..take]);
+                // Never silently truncate channel data: if it does not fit the caller's
+                // buffer the stream would be corrupted, so fail the session instead.
+                let take = data.len();
+                if take > shell_out.len() {
+                    return Err(SshError::PacketTooLarge);
+                }
+                shell_out[..take].copy_from_slice(data);
                 Ok(take)
             }
             (_, MSG_CHANNEL_EOF | MSG_CHANNEL_CLOSE | MSG_DISCONNECT) => {
@@ -1768,6 +1795,135 @@ mod tests {
         assert_eq!(&s_shell_buf[..n_in], b"sys\n");
     }
 
+    /// A server and client that have completed the handshake and opened the shell channel.
+    /// Runs a test body on a 32 MiB stack. Two protocol engines, a vault and the working
+    /// buffers of these tests exceed the default 2 MiB test-thread stack in debug builds.
+    fn on_large_stack(body: fn()) {
+        extern crate std;
+        let worker = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .expect("spawn test thread");
+        if let Err(panic) = worker.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn open_shell_pair() -> (SshServer, MockVault, SshClient) {
+        let mut user_seed = DsaB32::default();
+        user_seed.as_mut_slice().fill(0x77);
+        let user_signing_key = SigningKey::<MlDsa87>::from_seed(&user_seed);
+        let mut user_pk = [0u8; MLDSA87_PK_BYTES];
+        user_pk.copy_from_slice(user_signing_key.verifying_key().encode().as_slice());
+        let mut vault = MockVault::new(&user_pk);
+        let mut server = SshServer::new();
+        let mut client = SshClient::new("newos", user_signing_key, None, [0x99u8; 64]);
+        let mut s_shell = [0u8; 256];
+        let mut c_shell = [0u8; 256];
+        let mut tmp = [0u8; MAX_PACKET_BODY + 64];
+        for _ in 0..12 {
+            let n = server.pending_tx().len();
+            if n > 0 {
+                tmp[..n].copy_from_slice(server.pending_tx());
+                server.consume_tx(n);
+                let _ = client
+                    .feed_rx(&tmp[..n], [0x11; 16], [0x22; 32], &mut c_shell)
+                    .expect("client rx");
+            }
+            let n = client.pending_tx().len();
+            if n > 0 {
+                tmp[..n].copy_from_slice(client.pending_tx());
+                client.consume_tx(n);
+                let _ = server
+                    .feed_rx(&tmp[..n], &mut vault, &mut s_shell)
+                    .expect("server rx");
+            }
+        }
+        assert!(server.is_shell_open());
+        assert_eq!(client.state(), ClientState::ShellOpen);
+        (server, vault, client)
+    }
+
+    #[test]
+    fn shell_output_beyond_the_transmit_buffer_is_held_back_not_lost() {
+        on_large_stack(shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body);
+    }
+
+    fn shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body() {
+        let (mut server, _vault, mut client) = open_shell_pair();
+        // More shell output than the transmit buffer can hold at once.
+        let mut source = [0u8; 40_000];
+        for (i, b) in source.iter_mut().enumerate() {
+            *b = (i * 31 + 7).to_le_bytes()[0];
+        }
+        let mut received = [0u8; 40_000];
+        let mut received_len = 0usize;
+        let mut wire = [0u8; 2048];
+        let mut c_shell = [0u8; 4096];
+        let mut offered = 0usize;
+        let mut held_back = 0usize;
+        while offered < source.len() {
+            let end = (offered + 256).min(source.len());
+            let accepted = server
+                .send_shell_output(&source[offered..end])
+                .expect("queueing shell output must never fail for lack of space");
+            assert!(accepted <= end - offered);
+            if accepted < end - offered {
+                // The buffer is full: the rest was refused, not dropped. Let the peer read.
+                held_back += 1;
+                while !server.pending_tx().is_empty() {
+                    let n = server.pending_tx().len().min(wire.len());
+                    wire[..n].copy_from_slice(&server.pending_tx()[..n]);
+                    server.consume_tx(n);
+                    let got = client
+                        .feed_rx(&wire[..n], [0; 16], [0; 32], &mut c_shell)
+                        .expect("client rx");
+                    received[received_len..received_len + got].copy_from_slice(&c_shell[..got]);
+                    received_len += got;
+                }
+            }
+            offered += accepted;
+        }
+        while !server.pending_tx().is_empty() {
+            let n = server.pending_tx().len().min(wire.len());
+            wire[..n].copy_from_slice(&server.pending_tx()[..n]);
+            server.consume_tx(n);
+            let got = client
+                .feed_rx(&wire[..n], [0; 16], [0; 32], &mut c_shell)
+                .expect("client rx");
+            received[received_len..received_len + got].copy_from_slice(&c_shell[..got]);
+            received_len += got;
+        }
+        assert!(held_back > 0, "the test must fill the transmit buffer");
+        assert_eq!(received_len, source.len());
+        assert!(
+            received == source,
+            "shell output arrived altered or out of order"
+        );
+    }
+
+    #[test]
+    fn channel_data_larger_than_the_callers_buffer_fails_instead_of_truncating() {
+        on_large_stack(
+            channel_data_larger_than_the_callers_buffer_fails_instead_of_truncating_body,
+        );
+    }
+
+    fn channel_data_larger_than_the_callers_buffer_fails_instead_of_truncating_body() {
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        client.send_shell_input(&[b'x'; 200]).unwrap();
+        let n = client.pending_tx().len();
+        let mut wire = [0u8; 1024];
+        wire[..n].copy_from_slice(client.pending_tx());
+        client.consume_tx(n);
+        // The server-side caller only has room for 64 bytes.
+        let mut small = [0u8; 64];
+        assert_eq!(
+            server.feed_rx(&wire[..n], &mut vault, &mut small),
+            Err(SshError::PacketTooLarge)
+        );
+    }
+
     #[test]
     fn newkeys_without_a_derived_key_fails_closed() {
         // A server that is told to switch keys without having derived any must refuse rather
@@ -1969,7 +2125,7 @@ mod tests {
 
         // Sending shell data before ShellOpen must emit zero wire bytes on both sides
         let s_tx_before = server.pending_tx().len();
-        assert_eq!(server.send_shell_output(b"hi"), Ok(()));
+        assert_eq!(server.send_shell_output(b"hi"), Ok(0));
         assert_eq!(server.pending_tx().len(), s_tx_before);
         let c_tx_before = client.pending_tx().len();
         assert_eq!(client.send_shell_input(b"hi"), Ok(()));
