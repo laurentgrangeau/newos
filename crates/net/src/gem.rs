@@ -51,6 +51,14 @@ const NSR_IDLE: u32 = 1 << 2;
 // IEEE 802.3 Clause 22 MDIO constants (BCM54213PE PHY on Raspberry Pi 5 is at address 1)
 pub const RPI5_PHY_ADDR: u8 = 1;
 pub const MII_BMSR: u8 = 0x01;
+/// Autonegotiation advertisement register.
+pub const MII_ADVERTISE: u8 = 0x04;
+/// Link partner ability register.
+pub const MII_LPA: u8 = 0x05;
+/// 1000BASE-T control register.
+pub const MII_CTRL1000: u8 = 0x09;
+/// 1000BASE-T status register.
+pub const MII_STAT1000: u8 = 0x0A;
 pub const BMSR_LSTATUS: u16 = 1 << 2;
 const MAN_CLAUSE22_READ: u32 = (1 << 30) | (0b10 << 28) | (0b10 << 16);
 
@@ -241,6 +249,47 @@ impl GemDma {
     }
 }
 
+/// Speed and duplex an autonegotiated link settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkMode {
+    /// Link speed in Mbit/s: 1000, 100 or 10.
+    pub speed_mbps: u16,
+    /// Whether the link is full duplex.
+    pub full_duplex: bool,
+}
+
+/// Resolve the result of autonegotiation from the standard MII registers: advertisement
+/// (4), link partner ability (5), 1000BASE-T control (9) and 1000BASE-T status (10). The
+/// best mode both ends offer wins, as in IEEE 802.3 clause 28.
+#[must_use]
+pub const fn resolve_link_mode(adv: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> LinkMode {
+    const ADVERTISE_1000_FULL: u16 = 1 << 9;
+    const ADVERTISE_1000_HALF: u16 = 1 << 8;
+    const PARTNER_1000_FULL: u16 = 1 << 11;
+    const PARTNER_1000_HALF: u16 = 1 << 10;
+    const MODE_100_FULL: u16 = 1 << 8;
+    const MODE_100_HALF: u16 = 1 << 7;
+    const MODE_10_FULL: u16 = 1 << 6;
+
+    let common = adv & lpa;
+    let (speed_mbps, full_duplex) =
+        if (ctrl1000 & ADVERTISE_1000_FULL) != 0 && (stat1000 & PARTNER_1000_FULL) != 0 {
+            (1000, true)
+        } else if (ctrl1000 & ADVERTISE_1000_HALF) != 0 && (stat1000 & PARTNER_1000_HALF) != 0 {
+            (1000, false)
+        } else if (common & MODE_100_FULL) != 0 {
+            (100, true)
+        } else if (common & MODE_100_HALF) != 0 {
+            (100, false)
+        } else {
+            (10, (common & MODE_10_FULL) != 0)
+        };
+    LinkMode {
+        speed_mbps,
+        full_duplex,
+    }
+}
+
 /// Live EL0 RP1 Cadence GEM Gigabit Ethernet `smoltcp::phy::Device`.
 pub struct GemNetDevice<'a, T: MmioDmaTransport> {
     transport: T,
@@ -388,10 +437,13 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
 
         // 7. Preserve firmware PHY/RGMII config in NCFGR while enabling Full-Duplex + Gigabit + FCS strip + RX CSUM offload
         let prev_ncfgr = transport.read32(REG_NCFGR).unwrap_or(0);
-        let _ = transport.write32(REG_NCFGR, prev_ncfgr | NCFGR_RXCOEN);
         // Enable RX/TX completion interrupts for IRQ-driven EL0 `net-pd` wakeup
         let _ = transport.write32(REG_IER, ISR_RCOMP | ISR_TCOMP);
-        let ncfgr = prev_ncfgr | NCFGR_SPD | NCFGR_FD | NCFGR_GIGE | NCFGR_RFCS;
+        // Gigabit is selected by the gigabit bit alone; the 100 Mbit/s bit stays clear so the
+        // value matches what `sync_link_mode` writes for a gigabit link.
+        // The receive checksum bit must be part of the final value: writing it first and
+        // then a value without it switches the offload straight back off.
+        let ncfgr = (prev_ncfgr & !NCFGR_SPD) | NCFGR_FD | NCFGR_GIGE | NCFGR_RFCS | NCFGR_RXCOEN;
         transport
             .write32(REG_NCFGR, ncfgr)
             .map_err(NetError::MmioFailed)?;
@@ -452,6 +504,41 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
         let _ = self.mdio_read(phy_addr, MII_BMSR)?;
         let bmsr = self.mdio_read(phy_addr, MII_BMSR)?;
         Ok((bmsr & BMSR_LSTATUS) != 0)
+    }
+
+    /// Set the MAC's speed and duplex to what the PHY negotiated. Returns `None`, and leaves
+    /// the MAC alone, while the link is down.
+    ///
+    /// Initialization configures 1 Gbit/s full duplex; on a slower link the MAC must follow
+    /// the PHY or no frame gets through.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`SysError`] from the MDIO bus or the MAC registers.
+    pub fn sync_link_mode(&self, phy_addr: u8) -> Result<Option<LinkMode>, SysError> {
+        if !self.phy_link_up(phy_addr)? {
+            return Ok(None);
+        }
+        let mode = resolve_link_mode(
+            self.mdio_read(phy_addr, MII_ADVERTISE)?,
+            self.mdio_read(phy_addr, MII_LPA)?,
+            self.mdio_read(phy_addr, MII_CTRL1000)?,
+            self.mdio_read(phy_addr, MII_STAT1000)?,
+        );
+        let current = self.transport.read32(REG_NCFGR)?;
+        let mut wanted = current & !(NCFGR_SPD | NCFGR_FD | NCFGR_GIGE);
+        match mode.speed_mbps {
+            1000 => wanted |= NCFGR_GIGE,
+            100 => wanted |= NCFGR_SPD,
+            _ => {}
+        }
+        if mode.full_duplex {
+            wanted |= NCFGR_FD;
+        }
+        if wanted != current {
+            self.transport.write32(REG_NCFGR, wanted)?;
+        }
+        Ok(Some(mode))
     }
 
     /// Acknowledge and clear pending Cadence GEM RX/TX interrupt status bits.
@@ -670,9 +757,11 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1500;
         let mut csum = ChecksumCapabilities::default();
-        csum.ipv4 = Checksum::None;
-        csum.tcp = Checksum::None;
-        csum.udp = Checksum::None;
+        // The MAC fills in checksums on transmit. On receive the stack still verifies them:
+        // the MAC's own check is not relied on to keep corrupt packets out.
+        csum.ipv4 = Checksum::Rx;
+        csum.tcp = Checksum::Rx;
+        csum.udp = Checksum::Rx;
         caps.checksum = csum;
         caps
     }
@@ -732,6 +821,169 @@ mod tests {
         })
         .expect("valid GEM with SA1");
         assert_eq!(info2.mac, [0xDC, 0xA6, 0x32, 0x11, 0x22, 0x33]);
+    }
+
+    /// MAC and PHY register model: remembers `NCFGR` and answers MDIO reads per register.
+    struct LinkMock {
+        ncfgr: AtomicU32,
+        ncfgr_writes: AtomicU32,
+        mdio_reg: AtomicU32,
+        phy: [u16; 32],
+    }
+
+    impl LinkMock {
+        fn new(phy: [u16; 32]) -> Self {
+            Self {
+                ncfgr: AtomicU32::new(0),
+                ncfgr_writes: AtomicU32::new(0),
+                mdio_reg: AtomicU32::new(0),
+                phy,
+            }
+        }
+    }
+
+    impl MmioDmaTransport for &LinkMock {
+        fn read32(&self, offset: u64) -> Result<u32, SysError> {
+            match offset {
+                REG_MID => Ok(0x0007_0109),
+                REG_NSR => Ok(NSR_IDLE),
+                REG_NCFGR => Ok(self.ncfgr.load(Ordering::Relaxed)),
+                REG_MAN => {
+                    let reg = self.mdio_reg.load(Ordering::Relaxed) as usize;
+                    Ok(u32::from(self.phy.get(reg).copied().unwrap_or(0)))
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn write32(&self, offset: u64, val: u32) -> Result<(), SysError> {
+            match offset {
+                REG_NCFGR => {
+                    self.ncfgr.store(val, Ordering::Relaxed);
+                    self.ncfgr_writes.fetch_add(1, Ordering::Relaxed);
+                }
+                REG_MAN => self.mdio_reg.store((val >> 18) & 0x1F, Ordering::Relaxed),
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn virt_to_phys<T>(&self, r: &T) -> Result<u64, SysError> {
+            Ok(core::ptr::from_ref::<T>(r) as usize as u64)
+        }
+    }
+
+    fn phy_registers(up: bool, adv: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> [u16; 32] {
+        let mut phy = [0u16; 32];
+        phy[usize::from(MII_BMSR)] = if up { BMSR_LSTATUS } else { 0 };
+        phy[usize::from(MII_ADVERTISE)] = adv;
+        phy[usize::from(MII_LPA)] = lpa;
+        phy[usize::from(MII_CTRL1000)] = ctrl1000;
+        phy[usize::from(MII_STAT1000)] = stat1000;
+        phy
+    }
+
+    const TEST_INFO: GemInfo = GemInfo {
+        module_id: 0x0007_0109,
+        revision: 0x0109,
+        mac: [0x02, 0x5E, 0x14, 0x00, 0x05, 0x16],
+    };
+
+    #[test]
+    fn link_mode_is_the_best_mode_both_ends_offer() {
+        let mode = |speed_mbps, full_duplex| LinkMode {
+            speed_mbps,
+            full_duplex,
+        };
+        // Everything advertised on both ends.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0x0300, 0x0C00),
+            mode(1000, true)
+        );
+        // Gigabit advertised locally but the partner offers only half duplex gigabit.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0x0300, 0x0400),
+            mode(1000, false)
+        );
+        // The partner has no gigabit.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0x0300, 0),
+            mode(100, true)
+        );
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x0081, 0x0300, 0),
+            mode(100, false)
+        );
+        assert_eq!(resolve_link_mode(0x01E1, 0x0061, 0, 0), mode(10, true));
+        assert_eq!(resolve_link_mode(0x01E1, 0x0021, 0, 0), mode(10, false));
+        // Gigabit offered by the partner but not advertised locally.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0, 0x0C00),
+            mode(100, true)
+        );
+    }
+
+    #[test]
+    fn receive_checksum_offload_stays_on_and_the_stack_still_verifies() {
+        let dma = GemDma::new();
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let ncfgr = mock.ncfgr.load(Ordering::Relaxed);
+        assert_ne!(
+            ncfgr & NCFGR_RXCOEN,
+            0,
+            "the final NCFGR value keeps RX checksum on"
+        );
+        assert_ne!(ncfgr & NCFGR_RFCS, 0);
+        let caps = dev.capabilities();
+        assert!(caps.checksum.ipv4.rx());
+        assert!(caps.checksum.tcp.rx());
+        assert!(caps.checksum.udp.rx());
+        assert!(
+            !caps.checksum.tcp.tx(),
+            "transmit checksums are left to the MAC"
+        );
+    }
+
+    #[test]
+    fn the_mac_follows_the_speed_the_phy_negotiated() {
+        let dma = GemDma::new();
+        // A 100 Mbit/s full-duplex link.
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        assert_ne!(mock.ncfgr.load(Ordering::Relaxed) & NCFGR_GIGE, 0);
+        assert_eq!(
+            dev.sync_link_mode(RPI5_PHY_ADDR),
+            Ok(Some(LinkMode {
+                speed_mbps: 100,
+                full_duplex: true
+            }))
+        );
+        let ncfgr = mock.ncfgr.load(Ordering::Relaxed);
+        assert_eq!(ncfgr & NCFGR_GIGE, 0);
+        assert_ne!(ncfgr & NCFGR_SPD, 0);
+        assert_ne!(ncfgr & NCFGR_FD, 0);
+        assert_ne!(ncfgr & NCFGR_RXCOEN, 0, "unrelated bits are kept");
+
+        // A gigabit link needs no change after initialization.
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let writes = mock.ncfgr_writes.load(Ordering::Relaxed);
+        assert_eq!(
+            dev.sync_link_mode(RPI5_PHY_ADDR),
+            Ok(Some(LinkMode {
+                speed_mbps: 1000,
+                full_duplex: true
+            }))
+        );
+        assert_eq!(mock.ncfgr_writes.load(Ordering::Relaxed), writes);
+
+        // With the link down nothing is changed.
+        let mock = LinkMock::new(phy_registers(false, 0x01E1, 0x0021, 0, 0));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let before = mock.ncfgr.load(Ordering::Relaxed);
+        assert_eq!(dev.sync_link_mode(RPI5_PHY_ADDR), Ok(None));
+        assert_eq!(mock.ncfgr.load(Ordering::Relaxed), before);
     }
 
     #[test]

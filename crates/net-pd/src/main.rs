@@ -576,6 +576,16 @@ fn start_tcp_server(nic: NicKind, freq_hz: u64, out: &mut IpcLogConsole<256>) ->
         #[cfg(feature = "driver-gem")]
         NicKind::CadenceGem(g) => match GemNetDevice::init(CapNetTransport, g, &GEM_DMA) {
             Ok(dev) => {
+                // Follow the speed the PHY negotiated. This runs once: a link that comes up
+                // later, or renegotiates, keeps the 1 Gbit/s full-duplex default.
+                if let Ok(Some(mode)) = dev.sync_link_mode(newos_net::gem::RPI5_PHY_ADDR) {
+                    let _ = writeln!(
+                        out,
+                        "[net-pd] link {} Mbit/s, full duplex: {}",
+                        mode.speed_mbps, mode.full_duplex
+                    );
+                    out.flush();
+                }
                 // On real Raspberry Pi 5 hardware, start unconfigured (0.0.0.0) until DHCPv4
                 // leases an address — never fall back to QEMU's 10.0.2.15/24 on a real LAN.
                 let rpi5_init_cfg = NetConfig {
