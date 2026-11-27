@@ -701,22 +701,35 @@ pub fn mmio_write32(mmio_cap: CapId, byte_offset: u64, val: u32) -> Result<(), S
     .map(|_| ())
 }
 
-/// Translate an EL0 reference's virtual address in `vspace_cap` to its physical address
-/// for EL0 DMA ring programming (`Rights::READ` on `VSpace` capability).
+/// Translate an EL0 reference's virtual address in `vspace_cap` to its physical address for
+/// DMA ring programming. Needs `Rights::READ` on the `VSpace` capability and `Rights::WRITE`
+/// on `iospace_cap`; the kernel pins the page for the caller before returning its address.
 ///
 /// # Errors
-/// Returns [`SysError`] if `vspace_cap` lacks `Rights::READ` or `value` is not mapped in EL0.
-pub fn virt_to_phys_with_cap<T>(vspace_cap: CapId, value: &T) -> Result<u64, SysError> {
+/// Returns [`SysError`] if a capability is missing or lacks rights, `value` is not mapped in
+/// EL0 as ordinary memory, or the pin table is full.
+pub fn virt_to_phys_with_cap<T>(
+    vspace_cap: CapId,
+    iospace_cap: CapId,
+    value: &T,
+) -> Result<u64, SysError> {
     let va = core::ptr::from_ref(value).addr() as u64;
-    raw_syscall(SyscallNumber::VirtToPhys, vspace_cap.raw(), va, 0, 0)
+    raw_syscall(
+        SyscallNumber::VirtToPhys,
+        vspace_cap.raw(),
+        va,
+        iospace_cap.raw(),
+        0,
+    )
 }
 
-/// Translate an EL0 reference's virtual address in `BOOTSTRAP_VSPACE` to its physical address.
+/// Translate an EL0 reference's virtual address to its physical address using
+/// `BOOTSTRAP_VSPACE` and `BOOTSTRAP_IOSPACE`.
 ///
 /// # Errors
-/// Returns [`SysError`] if `BOOTSTRAP_VSPACE` lacks `Rights::READ` or `value` is not mapped in EL0.
+/// See [`virt_to_phys_with_cap`].
 pub fn virt_to_phys<T>(value: &T) -> Result<u64, SysError> {
-    virt_to_phys_with_cap(CapId::BOOTSTRAP_VSPACE, value)
+    virt_to_phys_with_cap(CapId::BOOTSTRAP_VSPACE, CapId::BOOTSTRAP_IOSPACE, value)
 }
 
 /// Perform PAN-safe DMA cache maintenance on `value` via `vspace_cap` (`Rights::READ`).

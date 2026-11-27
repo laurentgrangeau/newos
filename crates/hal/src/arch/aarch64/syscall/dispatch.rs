@@ -823,7 +823,7 @@ fn dispatch_syscall(
         SyscallNumber::MmioWrite32 => handle_mmio_write32(cur_pd, a0, a1, a2),
         SyscallNumber::DebugRead => handle_debug_read_syscall(cur_pd, a0),
         SyscallNumber::SysInfo => handle_sys_info_syscall(cur_pd, a0),
-        SyscallNumber::VirtToPhys => handle_virt_to_phys(cur_pd, cur_ttbr0, a0, a1),
+        SyscallNumber::VirtToPhys => handle_virt_to_phys(cur_pd, cur_ttbr0, a0, a1, a2),
         SyscallNumber::CapMint => handle_cap_mint(cur_pd, a0, a1, a2, a3),
         SyscallNumber::CapCopy => handle_cap_copy(cur_pd, a0, a1),
         SyscallNumber::CapMove => handle_cap_move(cur_pd, a0, a1),

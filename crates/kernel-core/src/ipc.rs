@@ -260,6 +260,7 @@ impl KernelIpcState {
     /// - Slot 5 (`BOOTSTRAP_CONSOLE`): `Console` capability (`READ | WRITE`)
     /// - Slot 6 (`BOOTSTRAP_POWER`): `PowerControl` capability (`Exit` / `SysInfo`)
     /// - Slot 7 (`BOOTSTRAP_VSPACE`): `VSpace` capability (`MapPage` / `UnmapPage` / `VirtToPhys`)
+    /// - Slot 38 (`BOOTSTRAP_IOSPACE`): `IoSpace` capability (`VirtToPhys` / `DmaMap`)
     ///
     /// # Errors
     /// Returns [`SysError::SlotOccupied`] or [`SysError::OutOfMemory`] if any bootstrap slot is already occupied.
@@ -340,6 +341,15 @@ impl KernelIpcState {
         let _ = self.root_cspace.insert_root_at(
             17,
             Capability::new(CapObject::Endpoint { id: 6 }, Rights::WRITE),
+        )?;
+        // The supervisor drives the NIC itself in configurations without `net-pd`, and
+        // physical addresses are only given to holders of an `IoSpace`.
+        let _ = self.root_cspace.insert_root_at(
+            38,
+            Capability::new(
+                CapObject::IoSpace { domain_id: 0 },
+                Rights::READ.union(Rights::WRITE),
+            ),
         )?;
         Ok((notif, ep, fault_notif))
     }

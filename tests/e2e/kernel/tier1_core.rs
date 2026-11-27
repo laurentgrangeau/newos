@@ -380,7 +380,13 @@ fn tier1_ipc_bootstrap_caps_layout() {
 
     let ep_cap = ipc.root_cspace.lookup(ep, Rights::ALL).unwrap();
     assert_eq!(ep_cap.badge, 0x5E14);
-    assert_eq!(ipc.root_cspace.occupied_count(), 15);
+    // 15 capabilities plus the supervisor's `IoSpace`, without which the kernel gives out no
+    // physical address.
+    assert_eq!(ipc.root_cspace.occupied_count(), 16);
+    assert!(
+        ipc.validate_iospace_for(0, CapId::BOOTSTRAP_IOSPACE, Rights::WRITE)
+            .is_ok()
+    );
     assert_eq!(
         ipc.validate_mmio_read32(CapId::BOOTSTRAP_NET_MMIO, 0),
         Ok(PhysAddr::new(0x1000_0000))

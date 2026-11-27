@@ -1476,6 +1476,34 @@ fn run_phase2e_panic_respawn_selftest(
     out.flush();
 }
 
+fn run_phase2f_phys_addr_selftest(out: &mut BufferedConsole<1024>) {
+    // Phase 2f Physical Address Self-Test: the kernel gives out a physical address only to
+    // a caller that presents an `IoSpace`, never on the strength of a `VSpace` alone.
+    static PROBE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    for not_an_iospace in [
+        CapId::BOOTSTRAP_EP,
+        CapId::BOOTSTRAP_VSPACE,
+        CapId::BOOTSTRAP_NOTIF,
+    ] {
+        if newos_user_rt::virt_to_phys_with_cap(CapId::BOOTSTRAP_VSPACE, not_an_iospace, &PROBE)
+            .is_ok()
+        {
+            selftest_fail(out, "Phase 2f physical address given without an IoSpace");
+        }
+    }
+    let first = newos_user_rt::virt_to_phys(&PROBE);
+    let second = newos_user_rt::virt_to_phys(&PROBE);
+    match (first, second) {
+        (Ok(a), Ok(b)) if a == b && a != 0 => {}
+        _ => selftest_fail(out, "Phase 2f physical address with an IoSpace"),
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2f physical address needs an IoSpace: OK"
+    );
+    out.flush();
+}
+
 fn run_phase2b_server_chaos_selftest(out: &mut BufferedConsole<1024>) {
     // Phase 2b All-Server Chaos Respawn & Zero-Leak Verification:
     // Destroy and respawn every isolated permanent server (Shell, Net, Key, Ssh) via its
@@ -1680,6 +1708,7 @@ pub fn main() -> ! {
     run_phase2_worker_chaos_selftest(&mut log_rx, &mut out);
     run_phase2d_reply_right_selftest(&mut log_rx, &mut out);
     run_phase2e_panic_respawn_selftest(&mut log_rx, &mut out);
+    run_phase2f_phys_addr_selftest(&mut out);
     run_phase2b_server_chaos_selftest(&mut out);
     run_phase3a_aarch64_bench(&mut out);
 

@@ -393,27 +393,44 @@ pub(super) fn handle_mmio_write32(
     Ok(0)
 }
 
+/// Translate one of the caller's own pages to its physical address for device programming.
+///
+/// A physical address is only useful for pointing a device at memory, so the caller must
+/// hold an `IoSpace` (`a2`) as well as `READ` on its `VSpace`, and the page is pinned for the
+/// caller before its address is returned: a frame whose address a domain has learned cannot
+/// be reclaimed and handed to someone else while that domain lives. There is no IOMMU, so
+/// this does not stop a domain that drives a DMA-capable device from programming some other
+/// address; such domains are part of the trusted computing base.
 pub(super) fn handle_virt_to_phys(
     cur_pd: usize,
     cur_ttbr0: u64,
     a0: u64,
     a1: u64,
+    a2: u64,
 ) -> Result<u64, SysError> {
     if a1 == 0 || a1 >= USER_ADDR_LIMIT {
         return Err(SysError::InvalidArgument);
     }
-    let root = IPC_STATE
-        .lock()
-        .validate_vspace_for(cur_pd, CapId::new(a0), Rights::READ)?;
+    let root = {
+        let ipc = IPC_STATE.lock();
+        let _iospace_id = ipc.validate_iospace_for(cur_pd, CapId::new(a2), Rights::WRITE)?;
+        ipc.validate_vspace_for(cur_pd, CapId::new(a0), Rights::READ)?
+    };
     let root_phys = resolve_vspace_root(root, cur_ttbr0);
     let hhdm = HHDM_OFFSET.load(Ordering::Acquire);
     let vspace = paging::Aarch64VSpace::from_root_phys(root_phys, hhdm);
     let va = VirtAddr::new_canonical(a1)?;
-    vspace
+    let (pa, flags) = vspace
         .translate(va)
         .filter(|(_, flags)| flags.privilege() == PagePrivilege::User)
-        .map(|(pa, _)| pa.raw())
-        .ok_or(SysError::InvalidArgument)
+        .ok_or(SysError::InvalidArgument)?;
+    // Device windows are not DMA memory.
+    if flags.cache_policy() == PageCachePolicy::DeviceNoCache {
+        return Err(SysError::InvalidArgument);
+    }
+    let page = PhysAddr::new(pa.raw() & !(PAGE_SIZE - 1));
+    FRAME_MAPPINGS.lock().pin_dma(page, dma_pin_owner(cur_pd))?;
+    Ok(pa.raw())
 }
 
 pub(super) fn handle_map_page(

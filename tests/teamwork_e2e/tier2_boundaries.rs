@@ -446,13 +446,14 @@ fn t2_ipc_retype_exhaustion_and_unsupported_types() {
         Err(SysError::Unsupported)
     );
 
-    // Exhaust endpoint pool (7 bootstrap + 9 retyped = 16 max)
+    // Exhaust endpoint pool (7 bootstrap + 9 retyped = 16 max). Slots 20..=28 are free in
+    // the supervisor's table; slot 38 holds its `IoSpace`.
     for i in 0..9 {
         ipc.untyped_retype_for(
             0,
             CapId::BOOTSTRAP_UNTYPED,
             ObjectType::Endpoint,
-            30 + i,
+            20 + i,
             &mut inv,
         )
         .unwrap();
