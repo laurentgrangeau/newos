@@ -342,12 +342,22 @@ fn forward_shell_input(input: &[u8]) {
     }
 }
 
+/// Shell output chunks discarded per loop pass while no shell session is open.
+const SHELL_OUTPUT_DISCARD_PER_PASS: u32 = 64;
+
 /// Times `ssh-pd` yields for the next shell output chunk before returning to its session loop.
 const SHELL_OUTPUT_EMPTY_POLLS: u32 = 4;
 
 fn drain_shell_output(server: &mut SshServer, staged: &mut StagedBytes<256>) {
     if !server.is_shell_open() {
+        // No session to deliver to: throw away whatever the shell is still writing for a
+        // session that has ended, so the shell is not left waiting on a full endpoint.
         staged.clear();
+        for _ in 0..SHELL_OUTPUT_DISCARD_PER_PASS {
+            if newos_user_rt::ipc_recv(CapId::BOOTSTRAP_SSH_OUT_EP).is_err() {
+                break;
+            }
+        }
         return;
     }
     // Shell output already taken from the endpoint stays staged until the SSH transport has

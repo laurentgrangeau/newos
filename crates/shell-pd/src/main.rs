@@ -110,9 +110,21 @@ impl StandaloneShellHost {
     /// busy. `ssh-pd` stops taking chunks while the SSH client is not reading, so this is
     /// where a slow client holds the shell back; it gives up after about two seconds so a
     /// client that has stopped reading altogether cannot stall the shell indefinitely.
-    /// Returns `false` if `ssh-pd` did not take the chunk in time.
-    fn send_ssh_output_chunk(word: u64) -> bool {
+    /// Returns `false` if `ssh-pd` did not take the chunk in time, or the session ended
+    /// while waiting.
+    ///
+    /// The authorisation gate is polled while waiting. Otherwise a session that closes while
+    /// output is still being written leaves its close signal unread for the whole wait, and
+    /// because the gate holds one signal at a time, `key-pd` cannot deliver the next
+    /// session's open signal and refuses that login.
+    fn send_ssh_output_chunk(&mut self, word: u64) -> bool {
         for attempt in 0..2_008u32 {
+            if attempt >= 8 {
+                self.poll_auth_gate();
+                if !self.is_ssh_active() {
+                    return false;
+                }
+            }
             match newos_user_rt::ipc_send(CapId::BOOTSTRAP_SSH_OUT_EP, word) {
                 Ok(()) => return true,
                 // `ssh-pd` usually takes the previous chunk as soon as it runs: hand it the
@@ -142,7 +154,7 @@ impl ShellHost for StandaloneShellHost {
                 // The endpoint holds one chunk at a time: wait for `ssh-pd` to take each one
                 // rather than dropping everything after the first. If `ssh-pd` has stopped
                 // reading, give up on the rest of this write instead of stalling the shell.
-                if !Self::send_ssh_output_chunk(word) {
+                if !self.send_ssh_output_chunk(word) {
                     break;
                 }
                 off = end;

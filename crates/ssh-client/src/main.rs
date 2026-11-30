@@ -181,6 +181,9 @@ impl From<io::Error> for ClientError {
 /// Longest time the client waits for the server to accept more input.
 const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Consecutive quiet reads (250 ms each) after the end of input before the client exits.
+const END_OF_INPUT_IDLE_READS: u32 = 6;
+
 /// Longest time the client waits for the handshake to complete.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -540,6 +543,16 @@ fn run_shell_session(
             .read_line(&mut line)
             .map_err(|e| ClientError::io("stdin", e))?;
         if n == 0 {
+            // No more input (a pipe or file ended). Replies to the last commands may still
+            // be on their way: keep reading until the server has been quiet for a while.
+            let mut idle_reads = 0u32;
+            while idle_reads < END_OF_INPUT_IDLE_READS {
+                match pump_server_output(client, stream, cookie, sign_rnd)? {
+                    ServerRead::Data => idle_reads = 0,
+                    ServerRead::Idle => idle_reads += 1,
+                    ServerRead::Closed => return Ok(()),
+                }
+            }
             break;
         }
         // The engine takes only what the server's window allows; the rest waits for the
