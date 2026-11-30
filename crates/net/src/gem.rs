@@ -249,6 +249,13 @@ impl GemDma {
     }
 }
 
+impl<T: MmioDmaTransport> Drop for GemNetDevice<'_, T> {
+    /// Stop the receiver and transmitter so the controller no longer uses the rings.
+    fn drop(&mut self) {
+        let _ = self.transport.write32(REG_NCR, 0);
+    }
+}
+
 /// Speed and duplex an autonegotiated link settled on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkMode {
@@ -318,11 +325,14 @@ impl<T: MmioDmaTransport> core::fmt::Debug for GemNetDevice<'_, T> {
 impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
     /// Initialize Cadence GEM with non-coherent DMA descriptor rings (explicit cache maintenance).
     ///
+    /// The controller writes into `dma` for as long as it runs, so the memory must be
+    /// `'static`. Dropping the driver stops the receiver and transmitter.
+    ///
     /// # Errors
     ///
     /// Returns [`NetError::MmioFailed`] or [`NetError::DmaTranslateFailed`] if register programming
     /// or DMA physical address translation fails.
-    pub fn init(transport: T, info: GemInfo, dma: &'a GemDma) -> Result<Self, NetError> {
+    pub fn init(transport: T, info: GemInfo, dma: &'static GemDma) -> Result<Self, NetError> {
         Self::init_inner(transport, info, dma, RingCoherency::NonCoherent)
     }
 
@@ -333,14 +343,18 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
     ///
     /// Returns [`NetError::MmioFailed`] or [`NetError::DmaTranslateFailed`] if register programming
     /// or DMA physical address translation fails.
-    pub fn init_coherent(transport: T, info: GemInfo, dma: &'a GemDma) -> Result<Self, NetError> {
+    pub fn init_coherent(
+        transport: T,
+        info: GemInfo,
+        dma: &'static GemDma,
+    ) -> Result<Self, NetError> {
         Self::init_inner(transport, info, dma, RingCoherency::Coherent)
     }
 
     fn init_inner(
         transport: T,
         info: GemInfo,
-        dma: &'a GemDma,
+        dma: &'static GemDma,
         ring_coherency: RingCoherency,
     ) -> Result<Self, NetError> {
         // 1. Disable RX/TX & mask interrupts while configuring DMA rings
@@ -771,6 +785,13 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
 mod tests {
     use super::*;
 
+    // Device memory must outlive the device, so each test owns a `static` block.
+    static TEST_DMA_DROP: GemDma = GemDma::new();
+    static TEST_DMA_1: GemDma = GemDma::new();
+    static TEST_DMA_2: GemDma = GemDma::new();
+    static TEST_DMA_3: GemDma = GemDma::new();
+    static TEST_DMA_4: GemDma = GemDma::new();
+
     struct MockGemTransport {
         mid: u32,
         phy_bmsr: u16,
@@ -827,6 +848,7 @@ mod tests {
     struct LinkMock {
         ncfgr: AtomicU32,
         ncfgr_writes: AtomicU32,
+        ncr: AtomicU32,
         mdio_reg: AtomicU32,
         phy: [u16; 32],
     }
@@ -836,6 +858,7 @@ mod tests {
             Self {
                 ncfgr: AtomicU32::new(0),
                 ncfgr_writes: AtomicU32::new(0),
+                ncr: AtomicU32::new(0),
                 mdio_reg: AtomicU32::new(0),
                 phy,
             }
@@ -863,6 +886,7 @@ mod tests {
                     self.ncfgr_writes.fetch_add(1, Ordering::Relaxed);
                 }
                 REG_MAN => self.mdio_reg.store((val >> 18) & 0x1F, Ordering::Relaxed),
+                REG_NCR => self.ncr.store(val, Ordering::Relaxed),
                 _ => {}
             }
             Ok(())
@@ -888,6 +912,18 @@ mod tests {
         revision: 0x0109,
         mac: [0x02, 0x5E, 0x14, 0x00, 0x05, 0x16],
     };
+
+    #[test]
+    fn dropping_the_driver_stops_the_controller() {
+        let dma: &'static GemDma = &TEST_DMA_DROP;
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
+        let running = mock.ncr.load(Ordering::Relaxed);
+        assert_ne!(running & NCR_RXEN, 0);
+        assert_ne!(running & NCR_TXEN, 0);
+        drop(dev);
+        assert_eq!(mock.ncr.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn link_mode_is_the_best_mode_both_ends_offer() {
@@ -925,9 +961,9 @@ mod tests {
 
     #[test]
     fn receive_checksum_offload_stays_on_and_the_stack_still_verifies() {
-        let dma = GemDma::new();
+        let dma: &'static GemDma = &TEST_DMA_1;
         let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
-        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
         let ncfgr = mock.ncfgr.load(Ordering::Relaxed);
         assert_ne!(
             ncfgr & NCFGR_RXCOEN,
@@ -947,10 +983,10 @@ mod tests {
 
     #[test]
     fn the_mac_follows_the_speed_the_phy_negotiated() {
-        let dma = GemDma::new();
+        let dma: &'static GemDma = &TEST_DMA_2;
         // A 100 Mbit/s full-duplex link.
         let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0));
-        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
         assert_ne!(mock.ncfgr.load(Ordering::Relaxed) & NCFGR_GIGE, 0);
         assert_eq!(
             dev.sync_link_mode(RPI5_PHY_ADDR),
@@ -967,7 +1003,7 @@ mod tests {
 
         // A gigabit link needs no change after initialization.
         let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
-        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
         let writes = mock.ncfgr_writes.load(Ordering::Relaxed);
         assert_eq!(
             dev.sync_link_mode(RPI5_PHY_ADDR),
@@ -980,7 +1016,7 @@ mod tests {
 
         // With the link down nothing is changed.
         let mock = LinkMock::new(phy_registers(false, 0x01E1, 0x0021, 0, 0));
-        let dev = GemNetDevice::init(&mock, TEST_INFO, &dma).expect("gem init");
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
         let before = mock.ncfgr.load(Ordering::Relaxed);
         assert_eq!(dev.sync_link_mode(RPI5_PHY_ADDR), Ok(None));
         assert_eq!(mock.ncfgr.load(Ordering::Relaxed), before);
@@ -988,7 +1024,7 @@ mod tests {
 
     #[test]
     fn gem_init_mdio_tx_rx_and_bad_length_drop() {
-        let dma = GemDma::new();
+        let dma: &'static GemDma = &TEST_DMA_3;
         let info = GemInfo {
             module_id: 0x0007_0109,
             revision: 0x0109,
@@ -998,7 +1034,7 @@ mod tests {
             mid: 0x0007_0109,
             phy_bmsr: BMSR_LSTATUS,
         };
-        let mut dev = GemNetDevice::init(transport, info, &dma).expect("gem init");
+        let mut dev = GemNetDevice::init(transport, info, dma).expect("gem init");
         assert_eq!(dev.capabilities().medium, Medium::Ethernet);
         assert_eq!(dev.phy_link_up(RPI5_PHY_ADDR), Ok(true));
 
@@ -1071,7 +1107,7 @@ mod tests {
             }
         }
 
-        let dma = GemDma::new();
+        let dma: &'static GemDma = &TEST_DMA_4;
         let info = GemInfo {
             module_id: 0x0007_0109,
             revision: 0x0109,
@@ -1085,7 +1121,7 @@ mod tests {
             cache_ops: AtomicU32::new(0),
         };
         assert_eq!(
-            GemNetDevice::init(&mmio_fail, info, &dma).err(),
+            GemNetDevice::init(&mmio_fail, info, dma).err(),
             Some(NetError::MmioFailed(SysError::InvalidCapability))
         );
 
@@ -1096,7 +1132,7 @@ mod tests {
             cache_ops: AtomicU32::new(0),
         };
         assert_eq!(
-            GemNetDevice::init(&dma_fail, info, &dma).err(),
+            GemNetDevice::init(&dma_fail, info, dma).err(),
             Some(NetError::DmaTranslateFailed(SysError::InvalidArgument))
         );
 
@@ -1106,7 +1142,7 @@ mod tests {
             fail_dma: false,
             cache_ops: AtomicU32::new(0),
         };
-        let mut dev = GemNetDevice::init_coherent(&ok_t, info, &dma).expect("coherent init");
+        let mut dev = GemNetDevice::init_coherent(&ok_t, info, dma).expect("coherent init");
         assert_eq!(ok_t.cache_ops.load(Ordering::Relaxed), 0);
 
         let old_addr0 = dma.rx_ring.0[0].addr_lo.load(Ordering::Relaxed);

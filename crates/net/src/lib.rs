@@ -846,8 +846,8 @@ pub fn run_icmp_ping<D: Device>(
 pub fn live_dhcp_v4<T: MmioDmaTransport>(
     transport: T,
     nic: NicKind,
-    virtio_dma: &VirtioNetDma,
-    gem_dma: &GemDma,
+    virtio_dma: &'static VirtioNetDma,
+    gem_dma: &'static GemDma,
 ) -> Result<NetConfig, NetError> {
     match nic {
         NicKind::Virtio(v) => {
@@ -880,8 +880,8 @@ pub fn live_icmp_ping<T: MmioDmaTransport>(
     nic: NicKind,
     cfg: &NetConfig,
     target: [u8; 4],
-    virtio_dma: &VirtioNetDma,
-    gem_dma: &GemDma,
+    virtio_dma: &'static VirtioNetDma,
+    gem_dma: &'static GemDma,
 ) -> Result<PingResult, NetError> {
     match nic {
         NicKind::Virtio(v) => {
@@ -918,8 +918,8 @@ pub fn live_dns_resolve_with_clock<T: MmioDmaTransport, C: NetClock>(
     cfg: &NetConfig,
     hostname: &str,
     timeout_ms: i64,
-    virtio_dma: &VirtioNetDma,
-    gem_dma: &GemDma,
+    virtio_dma: &'static VirtioNetDma,
+    gem_dma: &'static GemDma,
 ) -> Result<[u8; 4], NetError> {
     match nic {
         NicKind::Virtio(v) => {
@@ -952,8 +952,8 @@ pub fn live_dns_resolve<T: MmioDmaTransport>(
     nic: NicKind,
     cfg: &NetConfig,
     hostname: &str,
-    virtio_dma: &VirtioNetDma,
-    gem_dma: &GemDma,
+    virtio_dma: &'static VirtioNetDma,
+    gem_dma: &'static GemDma,
 ) -> Result<[u8; 4], NetError> {
     match nic {
         NicKind::Virtio(v) => {
@@ -1140,8 +1140,8 @@ pub fn live_tcp_exchange<T: MmioDmaTransport, C: NetClock>(
     tx_payload: &[u8],
     rx_out: &mut [u8],
     timeout_ms: i64,
-    virtio_dma: &VirtioNetDma,
-    gem_dma: &GemDma,
+    virtio_dma: &'static VirtioNetDma,
+    gem_dma: &'static GemDma,
 ) -> Result<usize, NetError> {
     match nic {
         NicKind::Virtio(v) => {
@@ -1343,6 +1343,9 @@ pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 ))]
 mod tests {
     use super::*;
+
+    // Device memory must outlive the device, so each test owns a `static` block.
+    static TEST_DMA_1: GemDma = GemDma::new();
     use core::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
@@ -1441,8 +1444,8 @@ mod tests {
         assert_eq!(info.module_id, 0x0007_0109);
         assert_eq!(info.mac, [0xD8, 0x3A, 0xDD, 0xAA, 0xBB, 0xCC]);
 
-        let dma = GemDma::new();
-        let mut dev = GemNetDevice::init(&mock, info, &dma).expect("gem init");
+        let dma: &'static GemDma = &TEST_DMA_1;
+        let mut dev = GemNetDevice::init(&mock, info, dma).expect("gem init");
         // Verify 64-bit DMA mode bit (bit 30) was programmed into DMACFG
         assert_ne!(mock.dmacfg.load(Ordering::Relaxed) & (1 << 30), 0);
         // Verify MDIO Clause 22 link-up probe works on BCM54213PE PHY address 1

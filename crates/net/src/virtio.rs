@@ -322,12 +322,16 @@ impl<T: MmioDmaTransport> core::fmt::Debug for VirtioNetDevice<'_, T> {
 impl<'a, T: MmioDmaTransport> VirtioNetDevice<'a, T> {
     /// Initialize a modern `VirtIO`-MMIO v2 network device at `slot` and arm RX/TX virtqueues.
     ///
+    /// The device writes into `dma` for as long as it runs, so the memory must be `'static`:
+    /// with a shorter borrow, leaking the driver object would leave the device writing into
+    /// memory that has been reused. Dropping the driver resets the device.
+    ///
     /// # Errors
     ///
     /// Returns [`NetError::MmioFailed`], [`NetError::DmaTranslateFailed`],
     /// [`NetError::UnsupportedVirtioVersion`], [`NetError::VirtioFeaturesRejected`], or
     /// [`NetError::VirtqueueTooSmall`] if initialization fails.
-    pub fn init(transport: T, slot: u8, dma: &'a VirtioNetDma) -> Result<Self, NetError> {
+    pub fn init(transport: T, slot: u8, dma: &'static VirtioNetDma) -> Result<Self, NetError> {
         let base = u64::from(slot) * 0x200;
 
         // 1. Reset device
@@ -462,6 +466,13 @@ impl<'a, T: MmioDmaTransport> VirtioNetDevice<'a, T> {
                 .transport
                 .write32(self.slot_base + REG_INTERRUPT_ACK, isr);
         }
+    }
+}
+
+impl<T: MmioDmaTransport> Drop for VirtioNetDevice<'_, T> {
+    /// Reset the device so it stops using the rings and buffers.
+    fn drop(&mut self) {
+        let _ = self.transport.write32(self.slot_base + REG_STATUS, 0);
     }
 }
 
@@ -714,6 +725,14 @@ impl<T: MmioDmaTransport> Device for VirtioNetDevice<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Device memory must outlive the device, so each test owns a `static` block.
+    static TEST_DMA_DROP: VirtioNetDma = VirtioNetDma::new();
+    static TEST_DMA_1: VirtioNetDma = VirtioNetDma::new();
+    static TEST_DMA_2: VirtioNetDma = VirtioNetDma::new();
+    static TEST_DMA_3: VirtioNetDma = VirtioNetDma::new();
+    static TEST_DMA_4: VirtioNetDma = VirtioNetDma::new();
+    static TEST_DMA_5: VirtioNetDma = VirtioNetDma::new();
     use newos_abi::SysError;
 
     struct MockVirtioTransport {
@@ -798,16 +817,16 @@ mod tests {
     #[test]
     fn virtio_net_init_tx_queue_full_and_rx_recycle() {
         // Queue too small must fail init cleanly
-        let dma = VirtioNetDma::new();
+        let dma: &'static VirtioNetDma = &TEST_DMA_1;
         let bad_transport = MockVirtioTransport::modern(4);
         assert_eq!(
-            VirtioNetDevice::init(&bad_transport, 0, &dma).err(),
+            VirtioNetDevice::init(&bad_transport, 0, dma).err(),
             Some(NetError::VirtqueueTooSmall)
         );
 
         // Valid init
         let transport = MockVirtioTransport::modern(QUEUE_SIZE_U32);
-        let mut dev = VirtioNetDevice::init(&transport, 0, &dma).expect("virtio init");
+        let mut dev = VirtioNetDevice::init(&transport, 0, dma).expect("virtio init");
         assert_eq!(dev.capabilities().medium, Medium::Ethernet);
         assert!(dev.receive(Instant::ZERO).is_none());
 
@@ -841,10 +860,10 @@ mod tests {
     #[test]
     fn features_are_taken_only_from_what_the_device_offers() {
         // A device that does not offer VIRTIO_F_VERSION_1 cannot be driven.
-        let dma = VirtioNetDma::new();
+        let dma: &'static VirtioNetDma = &TEST_DMA_2;
         let legacy = MockVirtioTransport::new(QUEUE_SIZE_U32, [FEATURE_MAC, 0]);
         assert_eq!(
-            VirtioNetDevice::init(&legacy, 0, &dma).err(),
+            VirtioNetDevice::init(&legacy, 0, dma).err(),
             Some(NetError::UnsupportedVirtioVersion)
         );
         assert_eq!(
@@ -856,7 +875,7 @@ mod tests {
         // A device that offers more than the driver understands, but no MAC feature: the
         // driver accepts VIRTIO_F_VERSION_1 and nothing the device did not offer.
         let no_mac = MockVirtioTransport::new(QUEUE_SIZE_U32, [0xFFFF_FFDF, 0xFFFF_FFFF]);
-        let _dev = VirtioNetDevice::init(&no_mac, 0, &dma).expect("init without MAC feature");
+        let _dev = VirtioNetDevice::init(&no_mac, 0, dma).expect("init without MAC feature");
         assert_eq!(no_mac.accepted[0].load(Ordering::Relaxed), 0);
         assert_eq!(
             no_mac.accepted[1].load(Ordering::Relaxed),
@@ -865,7 +884,7 @@ mod tests {
 
         // The usual case: both offered, both accepted, nothing else.
         let modern = MockVirtioTransport::new(QUEUE_SIZE_U32, [0xFFFF_FFFF, 0xFFFF_FFFF]);
-        let _dev = VirtioNetDevice::init(&modern, 0, &dma).expect("init");
+        let _dev = VirtioNetDevice::init(&modern, 0, dma).expect("init");
         assert_eq!(modern.accepted[0].load(Ordering::Relaxed), FEATURE_MAC);
         assert_eq!(
             modern.accepted[1].load(Ordering::Relaxed),
@@ -875,9 +894,9 @@ mod tests {
 
     #[test]
     fn a_transmit_buffer_is_reused_only_after_the_device_returns_it() {
-        let dma = VirtioNetDma::new();
+        let dma: &'static VirtioNetDma = &TEST_DMA_3;
         let transport = MockVirtioTransport::modern(QUEUE_SIZE_U32);
-        let mut dev = VirtioNetDevice::init(&transport, 0, &dma).expect("virtio init");
+        let mut dev = VirtioNetDevice::init(&transport, 0, dma).expect("virtio init");
 
         // Tokens that are never used must not use up buffers.
         for _ in 0..100 {
@@ -919,9 +938,9 @@ mod tests {
 
     #[test]
     fn a_receive_id_outside_the_ring_is_dropped() {
-        let dma = VirtioNetDma::new();
+        let dma: &'static VirtioNetDma = &TEST_DMA_4;
         let transport = MockVirtioTransport::modern(QUEUE_SIZE_U32);
-        let mut dev = VirtioNetDevice::init(&transport, 0, &dma).expect("virtio init");
+        let mut dev = VirtioNetDevice::init(&transport, 0, dma).expect("virtio init");
         let avail_before = dma.rx_avail.idx.load(Ordering::Relaxed);
 
         dma.rx_used.ring[0]
@@ -947,6 +966,19 @@ mod tests {
         dma.rx_used.idx.store(2, Ordering::Release);
         let (rx, _tx) = dev.receive(Instant::ZERO).expect("valid frame");
         rx.consume(|bytes| assert_eq!(bytes, &payload[..]));
+    }
+
+    #[test]
+    fn dropping_the_driver_resets_the_device() {
+        let dma: &'static VirtioNetDma = &TEST_DMA_DROP;
+        let transport = MockVirtioTransport::modern(QUEUE_SIZE_U32);
+        let dev = VirtioNetDevice::init(&transport, 0, dma).expect("virtio init");
+        assert_ne!(
+            transport.status.load(Ordering::Relaxed) & STATUS_DRIVER_OK,
+            0
+        );
+        drop(dev);
+        assert_eq!(transport.status.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -977,13 +1009,13 @@ mod tests {
             }
         }
 
-        let dma = VirtioNetDma::new();
+        let dma: &'static VirtioNetDma = &TEST_DMA_5;
         assert_eq!(
-            VirtioNetDevice::init(RejectFeaturesTransport, 0, &dma).err(),
+            VirtioNetDevice::init(RejectFeaturesTransport, 0, dma).err(),
             Some(NetError::VirtioFeaturesRejected)
         );
         assert_eq!(
-            VirtioNetDevice::init(FailMmioTransport, 0, &dma).err(),
+            VirtioNetDevice::init(FailMmioTransport, 0, dma).err(),
             Some(NetError::MmioFailed(SysError::InvalidCapability))
         );
     }
