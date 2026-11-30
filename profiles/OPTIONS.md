@@ -77,6 +77,8 @@ cargo xtask config --profile profiles/tinykernel.toml
 
 Every key is a `string[]` (pass `[]` to omit all drivers in that subsystem):
 
+> `storage`, `gpu`, `ai`, `usb`, `gpio` and `board` name crates under `experimental/`. No protection domain links them, they have never been run on hardware, and selecting them grants no device capability. Only `rng`, `wdt` and the network drivers under `[net]` end up in a boot image.
+
 | Key | Crate | Valid Values | Default | Dependencies | Description |
 |---|---|---|---|---|---|
 | `storage` | `newos-storage` | `"pcie"`, `"sdhci"`, `"nvme"`, `"caos-snapshot"` | all 4 | `"caos-snapshot"` requires `"sha3"` | PCIe ECAM enumerator, BCM2712 microSD SDHCI, NVMe 1.4 SSD, and SHA3-verified CAOS snapshots. |

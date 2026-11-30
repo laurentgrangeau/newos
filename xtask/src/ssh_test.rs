@@ -7,8 +7,8 @@
 
 use crate::error::XtaskError;
 use std::fs::{self, File};
-use std::io::Write as _;
-use std::net::TcpListener;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,6 +29,11 @@ const HOST_KEY_MISMATCH: &str = "HOST KEY FINGERPRINT MISMATCH";
 /// Commands sent back to back in the long-session scenario. Their output is larger than the
 /// 64 KiB channel window, so the session only completes if window adjustments flow.
 const BURST_COMMANDS: usize = 150;
+
+/// A client that never speaks must be dropped no earlier and no later than this: the guest
+/// allows 30 seconds for a login.
+const SILENT_CLIENT_MIN: Duration = Duration::from_secs(15);
+const SILENT_CLIENT_MAX: Duration = Duration::from_secs(90);
 
 /// Channel receive window the client announces; the burst output must exceed it.
 const CHANNEL_WINDOW_BYTES: usize = 65_536;
@@ -293,6 +298,38 @@ fn different_fingerprint(fingerprint: &str) -> String {
     format!("{head}{swapped}{}", rest.as_str())
 }
 
+/// Connect, say nothing, and return how long the guest keeps the connection open.
+fn silent_client_lifetime(port: u16) -> Result<Duration, XtaskError> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| XtaskError::io("silent client could not connect", e))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .map_err(|e| XtaskError::io("silent client read timeout", e))?;
+    let started = Instant::now();
+    let mut buf = [0u8; 256];
+    loop {
+        match stream.read(&mut buf) {
+            // Closed by the guest.
+            Ok(0) => return Ok(started.elapsed()),
+            // The guest's banner; it is not answered.
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if started.elapsed() > SILENT_CLIENT_MAX {
+                    return Err(XtaskError::Qemu(format!(
+                        "ssh-test (silent client): still connected after {}s",
+                        SILENT_CLIENT_MAX.as_secs()
+                    )));
+                }
+            }
+            // Reset by the guest.
+            Err(_) => return Ok(started.elapsed()),
+        }
+    }
+}
+
 /// Boot the guest with `qemu` and run the login scenarios against `port`.
 pub fn run(
     client: &Path,
@@ -361,7 +398,22 @@ pub fn run(
     authorized_session(client, keys, &fingerprint, port, work, "relogin", 3)?;
     println!("[ssh-test] second authorized login after refused sessions: OK");
 
-    // 5. A longer session: many commands back to back, and every reply must arrive whole.
+    // 5. A client that connects and never speaks holds the one session only for the login
+    //    grace period; after that the guest drops it and serves the next client.
+    let held = silent_client_lifetime(port)?;
+    if held < SILENT_CLIENT_MIN {
+        return Err(XtaskError::Qemu(format!(
+            "ssh-test (silent client): dropped after {:.1}s, before the grace period",
+            held.as_secs_f32()
+        )));
+    }
+    authorized_session(client, keys, &fingerprint, port, work, "after-silent", 3)?;
+    println!(
+        "[ssh-test] silent client dropped after {:.0}s, next login served: OK",
+        held.as_secs_f32()
+    );
+
+    // 6. A longer session: many commands back to back, and every reply must arrive whole.
     //    The output exceeds one channel window, so it also needs working window adjustments.
     let burst_input = "help\n".repeat(BURST_COMMANDS);
     let burst = run_client(
