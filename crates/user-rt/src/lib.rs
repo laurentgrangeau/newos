@@ -1139,6 +1139,39 @@ pub fn dma_map(
     )
 }
 
+/// Pin `frame_cap` for DMA, map it Normal Non-Cacheable at page-aligned `vaddr`, and return
+/// it as a page of device words. Descriptor rings placed here need no cache maintenance.
+///
+/// Callers must never unmap `vaddr` or unpin the frame for the lifetime of the protection
+/// domain.
+///
+/// # Errors
+/// Returns [`SysError`] if `vaddr` is zero or misaligned, or `DmaMap` fails (missing rights,
+/// address already mapped, out of memory).
+pub fn dma_map_page(
+    iospace_cap: CapId,
+    frame_cap: CapId,
+    vaddr: u64,
+) -> Result<&'static newos_abi::dma::DmaPage, SysError> {
+    if (vaddr & 0xFFF) != 0 || vaddr == 0 {
+        return Err(SysError::InvalidArgument);
+    }
+    dma_map(
+        iospace_cap,
+        frame_cap,
+        newos_abi::DMA_FLAG_NON_CACHEABLE,
+        vaddr,
+    )?;
+    // SAFETY: `DmaMap` with `DMA_FLAG_NON_CACHEABLE` succeeded, so the kernel mapped one 4 KiB
+    // RAM frame read-write at the 4 KiB-aligned `vaddr` in the caller's address space; it
+    // refuses an address that is already mapped, so nothing else in this domain lives there.
+    // The mapping stays installed for `'static` (never unmapped, see above). `DmaPage` is
+    // `#[repr(C, align(4096))]` with `size_of == 4096` and consists solely of `AtomicU32`,
+    // for which every bit pattern is valid and for which writes by the device, or through
+    // another reference from a repeated call, are not data races.
+    Ok(unsafe { &*(vaddr as *const newos_abi::dma::DmaPage) })
+}
+
 /// Unpin a previously DMA-mapped `Frame` capability from `iospace_cap`.
 ///
 /// # Errors

@@ -216,6 +216,16 @@ pub fn set_untyped_inventory(untyped: UntypedInventory) {
         let _ = IPC_STATE.lock().bind_bootstrap_untyped_region(region_idx);
     }
     *RUNTIME_UNTYPED.lock() = untyped;
+    // The boot-time domains were registered before any runtime memory existed, so their ring
+    // frames could not be allocated then. Without this they would run without shared rings
+    // until their first respawn.
+    let table = DOMAINS.lock();
+    let mut ipc = IPC_STATE.lock();
+    for (pd_id, dom) in table.domains.iter().enumerate() {
+        if let Some(dom) = dom {
+            provision_ring_frames(&mut ipc, dom.role, pd_id);
+        }
+    }
 }
 
 #[inline]
@@ -300,6 +310,23 @@ pub(super) fn reset_shared_rings_for_role(role: DomainRole) {
     }
 }
 
+/// Give `pd_id` the `Frame` capabilities for the shared rings its role uses: slot 36 (net ↔
+/// ssh ring), slot 37 (ssh ↔ key ring), slot 39 (NIC descriptor-ring page). Frames come from
+/// the runtime untyped memory; a capability that is already in place is left alone.
+fn provision_ring_frames(ipc: &mut KernelIpcState, role: DomainRole, pd_id: usize) {
+    let wanted: &[(&AtomicU64, usize)] = match role {
+        DomainRole::Net => &[(&NET_SSH_RING_PHYS, 36), (&NET_DMA_RING_PHYS, 39)],
+        DomainRole::Key => &[(&SSH_KEY_RING_PHYS, 37)],
+        DomainRole::Ssh => &[(&NET_SSH_RING_PHYS, 36), (&SSH_KEY_RING_PHYS, 37)],
+        _ => &[],
+    };
+    for &(frame, slot) in wanted {
+        if let Some(pa) = ensure_shared_ring_frame(frame) {
+            let _ = ipc.register_bootstrap_frame_cap(pd_id, slot, pa);
+        }
+    }
+}
+
 fn provision_role_caps(
     ipc: &mut KernelIpcState,
     role: DomainRole,
@@ -334,12 +361,7 @@ fn provision_role_caps(
             if let Some(irq) = board_irqs.net {
                 let _ = ipc.register_bootstrap_irq_cap(pd_id, 30, irq.irq(), irq.controller());
             }
-            if let Some(ring_pa) = ensure_shared_ring_frame(&NET_SSH_RING_PHYS) {
-                let _ = ipc.register_bootstrap_frame_cap(pd_id, 36, ring_pa);
-            }
-            if let Some(dma_pa) = ensure_shared_ring_frame(&NET_DMA_RING_PHYS) {
-                let _ = ipc.register_bootstrap_frame_cap(pd_id, 39, dma_pa);
-            }
+            provision_ring_frames(ipc, role, pd_id);
             let _ = ipc.register_child_thread_cap_in_root(42, pd_id)?;
             let _ = ipc.register_child_caps_in_root(pd_id)?;
         }
@@ -360,20 +382,13 @@ fn provision_role_caps(
             if let Some(irq) = board_irqs.rng {
                 let _ = ipc.register_bootstrap_irq_cap(pd_id, 31, irq.irq(), irq.controller());
             }
-            if let Some(ring_pa) = ensure_shared_ring_frame(&SSH_KEY_RING_PHYS) {
-                let _ = ipc.register_bootstrap_frame_cap(pd_id, 37, ring_pa);
-            }
+            provision_ring_frames(ipc, role, pd_id);
             let _ = ipc.register_child_thread_cap_in_root(43, pd_id)?;
             let _ = ipc.register_child_caps_in_root(pd_id)?;
         }
         DomainRole::Ssh => {
             ipc.init_ssh_pd_bootstrap_caps(pd_id)?;
-            if let Some(ring_pa) = ensure_shared_ring_frame(&NET_SSH_RING_PHYS) {
-                let _ = ipc.register_bootstrap_frame_cap(pd_id, 36, ring_pa);
-            }
-            if let Some(ring_pa) = ensure_shared_ring_frame(&SSH_KEY_RING_PHYS) {
-                let _ = ipc.register_bootstrap_frame_cap(pd_id, 37, ring_pa);
-            }
+            provision_ring_frames(ipc, role, pd_id);
             let _ = ipc.register_child_thread_cap_in_root(44, pd_id)?;
             let _ = ipc.register_child_caps_in_root(pd_id)?;
         }

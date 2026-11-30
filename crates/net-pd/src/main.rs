@@ -14,7 +14,9 @@
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
+use core::sync::atomic::Ordering;
 use newos_abi::CapId;
+use newos_abi::dma::DmaPage;
 #[cfg(feature = "tcp")]
 use newos_abi::ring::StagedBytes;
 #[cfg(feature = "tcp")]
@@ -528,7 +530,13 @@ fn read_cycles_or_zero() -> u64 {
 }
 
 #[cfg(feature = "tcp")]
-fn start_tcp_server(nic: NicKind, freq_hz: u64, out: &mut IpcLogConsole<256>) -> ! {
+#[cfg_attr(not(feature = "driver-gem"), allow(unused_variables))]
+fn start_tcp_server(
+    nic: NicKind,
+    ring_page: Option<&'static DmaPage>,
+    freq_hz: u64,
+    out: &mut IpcLogConsole<256>,
+) -> ! {
     let cycles_per_ms = (freq_hz / 1_000).max(1);
     let mut clock = CycleClock::new(read_cycles_or_zero as fn() -> u64, cycles_per_ms);
     let mac = nic.mac();
@@ -574,7 +582,12 @@ fn start_tcp_server(nic: NicKind, freq_hz: u64, out: &mut IpcLogConsole<256>) ->
             }
         },
         #[cfg(feature = "driver-gem")]
-        NicKind::CadenceGem(g) => match GemNetDevice::init(CapNetTransport, g, &GEM_DMA) {
+        // With the non-cacheable page the descriptor rings need no cache maintenance; without
+        // it the driver falls back to cacheable rings and explicit cleaning.
+        NicKind::CadenceGem(g) => match ring_page.map_or_else(
+            || GemNetDevice::init(CapNetTransport, g, &GEM_DMA),
+            |page| GemNetDevice::init_coherent(CapNetTransport, g, &GEM_DMA, page),
+        ) {
             Ok(dev) => {
                 // Follow the speed the PHY negotiated. This runs once: a link that comes up
                 // later, or renegotiates, keeps the 1 Gbit/s full-duplex default.
@@ -621,18 +634,34 @@ newos_user_rt::entry!(main);
 fn main() -> ! {
     let mut out = IpcLogConsole::<256>::new(CapId::BOOTSTRAP_LOG_EP);
 
-    if let Ok(iova) = newos_user_rt::dma_map(
+    // One non-cacheable page for the NIC's descriptor rings. It is mapped and checked on
+    // every board; only the GEM driver places its rings there.
+    let ring_page = match newos_user_rt::dma_map_page(
         CapId::BOOTSTRAP_IOSPACE,
         CapId::BOOTSTRAP_NET_DMA_RING,
-        newos_abi::DMA_FLAG_NON_CACHEABLE,
         NET_DMA_RING_VADDR,
     ) {
-        let _ = writeln!(
-            out,
-            "[net-pd] IoSpace Normal-NC DMA ring pinned (iova={iova:#x})"
-        );
-        out.flush();
-    }
+        Ok(page) => {
+            // Write and read back the last word: the rings never reach it.
+            const PROBE: u32 = 0x5EED_D0A1;
+            let last = &page.0[newos_abi::dma::DMA_PAGE_WORDS - 1];
+            last.store(PROBE, Ordering::Release);
+            let ok = last.load(Ordering::Acquire) == PROBE;
+            last.store(0, Ordering::Release);
+            if ok {
+                let _ = writeln!(out, "[net-pd] DMA ring page ready (non-cacheable)");
+            } else {
+                let _ = writeln!(out, "[net-pd] DMA ring page read-back mismatch");
+            }
+            out.flush();
+            ok.then_some(page)
+        }
+        Err(e) => {
+            let _ = writeln!(out, "[net-pd] DMA ring page unavailable: {e}");
+            out.flush();
+            None
+        }
+    };
 
     let Some(nic) =
         newos_net::probe_nic(|off| newos_user_rt::mmio_read32(CapId::BOOTSTRAP_NET_MMIO, off))
@@ -647,6 +676,7 @@ fn main() -> ! {
 
     #[cfg(not(feature = "tcp"))]
     {
+        let _ = ring_page;
         let _ = writeln!(
             out,
             "[net-pd] online ({}, ipv4={}, ipv6={}, tcp=false; no TCP listener started)",
@@ -663,7 +693,7 @@ fn main() -> ! {
     #[cfg(feature = "tcp")]
     {
         let freq_hz = newos_user_rt::timer_freq_hz();
-        start_tcp_server(nic, freq_hz, &mut out)
+        start_tcp_server(nic, ring_page, freq_hz, &mut out)
     }
 }
 

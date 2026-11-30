@@ -35,6 +35,9 @@ const BURST_COMMANDS: usize = 150;
 const SILENT_CLIENT_MIN: Duration = Duration::from_secs(15);
 const SILENT_CLIENT_MAX: Duration = Duration::from_secs(90);
 
+/// What `net-pd` prints once its non-cacheable descriptor-ring page is mapped and verified.
+const DMA_RING_PAGE_READY: &str = "[net-pd] DMA ring page ready";
+
 /// Channel receive window the client announces; the burst output must exceed it.
 const CHANNEL_WINDOW_BYTES: usize = 65_536;
 
@@ -443,6 +446,14 @@ pub fn run(
         burst.stdout.len()
     );
 
+    // The network domain maps one non-cacheable page for descriptor rings and checks it can
+    // read back what it writes there.
+    if !read_serial(&serial_path).contains(DMA_RING_PAGE_READY) {
+        return Err(XtaskError::Qemu(format!(
+            "ssh-test: guest serial log lacks `{DMA_RING_PAGE_READY}` (see {})",
+            serial_path.display()
+        )));
+    }
     if let Some(marker) = guest_crash_marker(&read_serial(&serial_path)) {
         return Err(XtaskError::Qemu(format!(
             "ssh-test: guest serial log contains `{marker}` (see {})",

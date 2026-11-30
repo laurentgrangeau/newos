@@ -2,6 +2,7 @@
 
 //! Shared ABI contract between the microkernel (EL1) and EL0 protection domains.
 
+pub mod dma;
 pub mod ring;
 pub mod timestamp;
 #[cfg(feature = "sha3")]
