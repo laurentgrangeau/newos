@@ -9,7 +9,8 @@ use crate::memory::{PhysAddr, UntypedInventory};
 use core::fmt;
 use newos_abi::{CapId, ObjectType, Rights, SysError, auth_gate_ipc, key_ipc, net_ipc, role_badge};
 
-const MAX_NOTIFICATIONS: usize = 16;
+/// Maximum number of kernel `Notification` objects (`0..MAX_NOTIFICATIONS`).
+pub const MAX_NOTIFICATIONS: usize = 16;
 const MAX_NOTIFICATIONS_U32: u32 = 16;
 /// Maximum number of kernel IPC `Endpoint` objects (`0..MAX_ENDPOINTS`).
 pub const MAX_ENDPOINTS: usize = 16;
