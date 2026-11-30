@@ -573,6 +573,26 @@ pub fn load_elf64_into_vspace<V: VSpaceMapper>(
         })?;
     }
 
+    // With relocations applied, the image's RELRO pages (relocated pointer tables, the GOT,
+    // the dynamic section) never need writing again: remap them read-only so a memory-safety
+    // bug in the domain cannot redirect them.
+    if let Some((first, end)) = parsed.relro_page_range() {
+        let read_only = PageFlags::new(
+            PageAccess::ReadOnly,
+            PagePrivilege::User,
+            PageCachePolicy::NormalCacheable,
+        );
+        let mut page = first;
+        while page < end {
+            let virt = VirtAddr::new_page_aligned(page)?;
+            let frame = vspace.unmap_4k(virt)?;
+            vspace.map_4k(virt, frame, read_only, untyped)?;
+            page = page
+                .checked_add(PAGE_SIZE)
+                .ok_or(SysError::InvalidArgument)?;
+        }
+    }
+
     // Map EL0 data stack (USER | RW | UXN/PXN) with ASLR slide and an unmapped 4 KiB guard page
     // immediately below `stack_base` so any stack overflow traps cleanly.
     let stack_base = USER_STACK_BASE.saturating_sub(stack_slide & !memory::PAGE_MASK);

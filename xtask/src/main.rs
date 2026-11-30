@@ -1215,18 +1215,12 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
         let data =
             fs::read(path).map_err(|e| XtaskError::io(format!("read {}", path.display()), e))?;
         let report = audit_elf_bytes(name, &data)?;
-        // The kernel must have a RELRO segment. The protection-domain images do not have
-        // one yet (their linker scripts keep relocated data in the writable segment and the
-        // loader has no read-only-after-relocation step), so for them it is reported, loudly,
-        // rather than required.
+        // Every image is linked with a RELRO segment, and the loader enforces it.
         if !report.has_relro {
-            if *name == "newos-kernel" {
-                return Err(XtaskError::ElfAudit {
-                    binary: (*name).to_string(),
-                    reason: "no PT_GNU_RELRO segment".into(),
-                });
-            }
-            println!("[audit-elf] WARNING: {name} has no PT_GNU_RELRO segment");
+            return Err(XtaskError::ElfAudit {
+                binary: (*name).to_string(),
+                reason: "no PT_GNU_RELRO segment".into(),
+            });
         }
         let neon_note = if *name == "newos-kernel" {
             // A check that cannot run is a failed check, not a skipped one.
