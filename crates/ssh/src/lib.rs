@@ -2354,12 +2354,16 @@ mod tests {
         let mut c_shell = [0u8; 4096];
         let mut offered = 0usize;
         let mut held_back = 0usize;
+        let mut stalls = 0usize;
         while offered < source.len() {
             let end = (offered + 256).min(source.len());
             let accepted = server
                 .send_shell_output(&source[offered..end])
                 .expect("queueing shell output must never fail for lack of space");
             assert!(accepted <= end - offered);
+            // Fail instead of spinning if the server stops accepting output altogether.
+            stalls = if accepted == 0 { stalls + 1 } else { 0 };
+            assert!(stalls < 8, "the server never accepted more shell output");
             if accepted < end - offered {
                 // The buffer is full: the rest was refused, not dropped. Let the peer read.
                 held_back += 1;

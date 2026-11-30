@@ -33,5 +33,9 @@ exclude_globs = [
     "tests/**",
 ]
 
+# Code that no host test build compiles, so every mutant in it would be reported as missed:
+# Kani proof harnesses (`cfg(kani)`) and the fuzz-only packet hook (`cfg(fuzzing)`).
+exclude_re = ["kani_proofs::", "fuzz_send_raw_payload"]
+
 timeout_multiplier = 3.0
 minimum_test_timeout = 30
