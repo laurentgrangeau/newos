@@ -1141,6 +1141,7 @@ fn run_fuzz(root: &Path, args: &[String]) -> Result<(), XtaskError> {
         "fuzz_aead_decrypt",
         "fuzz_gpt_profile",
         "fuzz_ssh_server",
+        "fuzz_ssh_session",
         "fuzz_caos_snapshot",
         "fuzz_ipc_words",
     ];

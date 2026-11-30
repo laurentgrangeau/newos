@@ -661,6 +661,17 @@ impl SshServer {
         self.tx_len += take;
     }
 
+    /// Fuzzing builds only (`--cfg fuzzing`, set by `cargo fuzz`): encrypt and queue an
+    /// arbitrary payload as one packet under the session keys, so a fuzzer can reach the
+    /// peer's handling of authenticated packets of any type. Not compiled otherwise.
+    ///
+    /// # Errors
+    /// Returns [`SshError`] if the payload does not fit the transmit buffer.
+    #[cfg(fuzzing)]
+    pub fn fuzz_send_raw_payload(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        self.send_packet(payload)
+    }
+
     fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
         if self.tx_off > 0 {
             let rem = self.tx_len - self.tx_off;
@@ -1400,6 +1411,17 @@ impl SshClient {
         let take = data.len().min(avail);
         self.tx_buf[self.tx_len..self.tx_len + take].copy_from_slice(&data[..take]);
         self.tx_len += take;
+    }
+
+    /// Fuzzing builds only (`--cfg fuzzing`, set by `cargo fuzz`): encrypt and queue an
+    /// arbitrary payload as one packet under the session keys, so a fuzzer can reach the
+    /// peer's handling of authenticated packets of any type. Not compiled otherwise.
+    ///
+    /// # Errors
+    /// Returns [`SshError`] if the payload does not fit the transmit buffer.
+    #[cfg(fuzzing)]
+    pub fn fuzz_send_raw_payload(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        self.send_packet(payload)
     }
 
     fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
