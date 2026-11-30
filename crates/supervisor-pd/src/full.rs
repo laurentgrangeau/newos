@@ -1615,6 +1615,129 @@ fn run_phase2h_pinned_frame_selftest(out: &mut BufferedConsole<1024>) {
     out.flush();
 }
 
+fn run_phase2i_capability_authority_selftest(out: &mut BufferedConsole<1024>) {
+    // Phase 2i Capability Authority Negative Self-Test, through the real system call path:
+    // a derived capability never carries more than it was given, a badge cannot be changed,
+    // revoked and deleted capabilities stop working, and a page cannot be writable and
+    // executable at once.
+    use newos_abi::Rights;
+    use newos_user_rt::{cap_delete, cap_mint, cap_revoke, notify_signal};
+
+    // Two bits of the general notification that nothing else uses.
+    const SIGNAL_BIT: u64 = 1 << 50;
+    const BADGE_BIT: u64 = 1 << 51;
+    const TEST_BITS: u64 = SIGNAL_BIT | BADGE_BIT;
+    const SOURCE: CapId = CapId::BOOTSTRAP_NOTIF;
+    // Collect (and clear) the test bits through `cap`, leaving all other bits alone.
+    let take = |cap: CapId| newos_user_rt::notify_wait(cap, TEST_BITS, 1_000_000).map(|r| r.0);
+    let _ = take(SOURCE);
+
+    // 1. Rights are attenuated: a read-only copy can read but cannot signal.
+    let Ok(read_only) = cap_mint(SOURCE, None, Rights::READ, None) else {
+        selftest_fail(out, "Phase 2i could not mint a read-only capability");
+    };
+    if notify_signal(read_only, SIGNAL_BIT) != Err(SysError::InsufficientRights) {
+        selftest_fail(out, "Phase 2i a read-only capability was allowed to signal");
+    }
+    if take(SOURCE) != Ok(0) {
+        selftest_fail(out, "Phase 2i a refused signal was delivered anyway");
+    }
+
+    // 2. Rights cannot be regained: without GRANT nothing can be derived at all, and with
+    //    GRANT a request for every right still yields only what the parent has.
+    if cap_mint(read_only, None, Rights::ALL, None) != Err(SysError::InsufficientRights) {
+        selftest_fail(out, "Phase 2i a capability without GRANT was derived from");
+    }
+    let no_revoke = Rights::READ.union(Rights::WRITE).union(Rights::GRANT);
+    let Ok(parent) = cap_mint(SOURCE, None, no_revoke, None) else {
+        selftest_fail(out, "Phase 2i could not mint the parent capability");
+    };
+    let Ok(child) = cap_mint(parent, None, Rights::ALL, None) else {
+        selftest_fail(out, "Phase 2i could not mint the child capability");
+    };
+    if cap_revoke(child) != Err(SysError::InsufficientRights) {
+        selftest_fail(
+            out,
+            "Phase 2i a child gained a right its parent does not have",
+        );
+    }
+    if notify_signal(child, SIGNAL_BIT).is_err() || take(read_only) != Ok(SIGNAL_BIT) {
+        selftest_fail(
+            out,
+            "Phase 2i attenuated capabilities lost the rights they do have",
+        );
+    }
+
+    // 3. A badge is fixed once set, and overrides whatever the holder tries to send.
+    let Ok(badged) = cap_mint(SOURCE, None, Rights::ALL, Some(BADGE_BIT)) else {
+        selftest_fail(out, "Phase 2i could not mint a badged capability");
+    };
+    if cap_mint(badged, None, Rights::ALL, Some(SIGNAL_BIT)) != Err(SysError::InsufficientRights)
+        || cap_mint(SOURCE, None, Rights::ALL, Some(0)) != Err(SysError::InvalidArgument)
+    {
+        selftest_fail(out, "Phase 2i a badge could be replaced or set to zero");
+    }
+    if notify_signal(badged, SIGNAL_BIT).is_err() || take(SOURCE) != Ok(BADGE_BIT) {
+        selftest_fail(
+            out,
+            "Phase 2i a badged capability sent something other than its badge",
+        );
+    }
+
+    // 4. Revoking removes every descendant and leaves the revoked capability itself usable.
+    let Ok(grandchild) = cap_mint(badged, None, Rights::READ.union(Rights::WRITE), None) else {
+        selftest_fail(out, "Phase 2i could not mint under the badged capability");
+    };
+    if !matches!(cap_revoke(badged), Ok(n) if n >= 1) {
+        selftest_fail(out, "Phase 2i CapRevoke removed nothing");
+    }
+    if notify_signal(grandchild, SIGNAL_BIT) != Err(SysError::InvalidCapability) {
+        selftest_fail(out, "Phase 2i a revoked capability still works");
+    }
+    if notify_signal(badged, SIGNAL_BIT).is_err() || take(SOURCE) != Ok(BADGE_BIT) {
+        selftest_fail(
+            out,
+            "Phase 2i CapRevoke damaged the capability it was called on",
+        );
+    }
+    if notify_signal(child, SIGNAL_BIT).is_err() || take(SOURCE) != Ok(SIGNAL_BIT) {
+        selftest_fail(out, "Phase 2i CapRevoke removed an unrelated capability");
+    }
+
+    // 5. A deleted capability is dead, and stays dead.
+    if cap_delete(badged).is_err()
+        || notify_signal(badged, SIGNAL_BIT) != Err(SysError::InvalidCapability)
+        || cap_delete(badged) != Err(SysError::InvalidCapability)
+    {
+        selftest_fail(
+            out,
+            "Phase 2i a deleted capability still works or deleted twice",
+        );
+    }
+
+    // 6. A capability of the wrong kind is refused, and so is a writable+executable page.
+    if notify_signal(CapId::BOOTSTRAP_EP, SIGNAL_BIT) != Err(SysError::InvalidArgument) {
+        selftest_fail(out, "Phase 2i an Endpoint was accepted as a Notification");
+    }
+    if newos_user_rt::map_page(0x3000_0000, Rights::WRITE.union(Rights::EXEC))
+        != Err(SysError::InvalidArgument)
+    {
+        selftest_fail(out, "Phase 2i a writable and executable page was mapped");
+    }
+
+    if cap_delete(child).is_err() || cap_delete(parent).is_err() || cap_delete(read_only).is_err() {
+        selftest_fail(out, "Phase 2i cleanup");
+    }
+    if take(SOURCE) != Ok(0) {
+        selftest_fail(out, "Phase 2i left signal bits behind");
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2i capability authority (attenuation, badge, revoke, delete, W^X): OK"
+    );
+    out.flush();
+}
+
 fn run_phase2b_server_chaos_selftest(out: &mut BufferedConsole<1024>) {
     // Phase 2b All-Server Chaos Respawn & Zero-Leak Verification:
     // Destroy and respawn every isolated permanent server (Shell, Net, Key, Ssh) via its
@@ -1822,6 +1945,7 @@ pub fn main() -> ! {
     run_phase2f_phys_addr_selftest(&mut out);
     run_phase2g_stale_thread_cap_selftest(&mut log_rx, &mut out);
     run_phase2h_pinned_frame_selftest(&mut out);
+    run_phase2i_capability_authority_selftest(&mut out);
     run_phase2b_server_chaos_selftest(&mut out);
     run_phase3a_aarch64_bench(&mut out);
 
