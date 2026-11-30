@@ -753,19 +753,7 @@ mod tests {
     }
 }
 
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    fn openssh_chacha20_poly1305_seal_open_roundtrip() {
-        let key: [u8; 64] = kani::any();
-        let seq: u64 = kani::any();
-        let mut pkt: [u8; 12] = kani::any();
-        let orig = pkt;
-        let cipher = OpenSshChaCha20Poly1305::new(&key);
-        let tag = cipher.seal_in_place(seq, &mut pkt);
-        assert!(cipher.open_in_place(seq, &mut pkt, &tag));
-        assert_eq!(&pkt[4..], &orig[4..]);
-    }
-}
+// There is no Kani proof for this module. A seal/open round-trip harness existed, but the
+// verifier never finished it (stopped after 25 minutes with an arbitrary key, and after
+// 4 minutes with a fixed key): Poly1305 arithmetic is out of reach for a bit-level solver.
+// The round trip and tamper rejection are covered by the unit tests and the property test.

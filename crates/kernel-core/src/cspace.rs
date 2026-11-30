@@ -1748,4 +1748,60 @@ mod kani_proofs {
         );
         assert!(cnode.lookup(id2, Rights::NONE).is_ok());
     }
+
+    /// Prove revocation on a small derivation tree, for either choice of what to revoke and
+    /// for every set of rights the middle capability may hold:
+    ///
+    /// ```text
+    /// unrelated      root ── child ── grandchild
+    ///                   └── sibling
+    /// ```
+    ///
+    /// Revoking removes every descendant and nothing else; the revoked capability, its
+    /// ancestors and unrelated capabilities survive; without `REVOKE` nothing is removed;
+    /// and a removed handle stays dead after its slot is reused.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn cnode_revoke_removes_exactly_the_descendants() {
+        let dead = Err(SysError::InvalidCapability);
+        let mut cnode: CNode<8> = CNode::new();
+        let endpoint = |id| Capability::new(CapObject::Endpoint { id }, Rights::ALL);
+        let unrelated = cnode.insert_root(endpoint(9)).unwrap();
+        let root = cnode.insert_root(endpoint(1)).unwrap();
+        let child_bits: u8 = kani::any();
+        let child_rights = Rights::from_bits_truncate(child_bits).union(Rights::GRANT);
+        let child = cnode.mint(root, 3, child_rights, None).unwrap();
+        let grandchild = cnode.mint(child, 4, Rights::ALL, None).unwrap();
+        let sibling = cnode.mint(root, 5, Rights::ALL, None).unwrap();
+
+        let revoke_root: bool = kani::any();
+        let target = if revoke_root { root } else { child };
+        let allowed = revoke_root || child_rights.contains(Rights::REVOKE);
+        let result = cnode.revoke(target);
+
+        let alive = |cnode: &CNode<8>, id| cnode.lookup(id, Rights::NONE).is_ok();
+        if !allowed {
+            assert_eq!(result, Err(SysError::InsufficientRights));
+            assert!(alive(&cnode, child) && alive(&cnode, grandchild) && alive(&cnode, sibling));
+        } else if revoke_root {
+            assert_eq!(result, Ok(3));
+            assert_eq!(cnode.lookup(child, Rights::NONE), dead);
+            assert_eq!(cnode.lookup(grandchild, Rights::NONE), dead);
+            assert_eq!(cnode.lookup(sibling, Rights::NONE), dead);
+        } else {
+            assert_eq!(result, Ok(1));
+            assert_eq!(cnode.lookup(grandchild, Rights::NONE), dead);
+            assert!(alive(&cnode, child) && alive(&cnode, sibling));
+        }
+        assert!(alive(&cnode, root) && alive(&cnode, unrelated));
+
+        if allowed {
+            // Nothing is left to remove, and the freed slot can be used again without
+            // bringing the old handle back to life.
+            assert_eq!(cnode.revoke(target), Ok(0));
+            let reused = cnode.mint(root, 4, Rights::ALL, None).unwrap();
+            assert_ne!(reused, grandchild);
+            assert_eq!(cnode.lookup(grandchild, Rights::NONE), dead);
+        }
+    }
 }

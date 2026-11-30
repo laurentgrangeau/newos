@@ -609,12 +609,48 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+
+    /// One program header with every byte arbitrary, at any load base: whenever it is
+    /// accepted as a loadable segment, the segment lies inside the file, fits below the
+    /// user address limit without overflow, belongs to user space, and is never both
+    /// writable and executable.
+    ///
+    /// This checks the segment parser on its own. The whole-image parser returns these
+    /// segments unchanged, but that composition is not proved here: every harness that
+    /// called `parse_elf64` (the original 64-byte one included) ran the verifier out of
+    /// memory or past ten minutes on a 15 GB machine. Panic-freedom of the whole parser is
+    /// covered by the property test and the fuzz target instead.
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn parse_elf64_never_panics_on_arbitrary_64_byte_header() {
-        let data: [u8; 64] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= data.len());
-        let _ = parse_elf64(&data[..len]);
+    fn load_segment_accepted_is_in_bounds_and_never_writable_executable() {
+        let header: [u8; 56] = kani::any();
+        let load_base: u64 = kani::any();
+        let parsed = parse_load_segment(&header, 0, load_base);
+        // The accepting path must be reachable, or the assertions below prove nothing.
+        kani::cover!(parsed.is_ok(), "a program header can be accepted");
+        kani::cover!(
+            parsed.is_ok_and(|seg| seg.flags.writable),
+            "a writable segment can be accepted"
+        );
+        kani::cover!(
+            parsed.is_ok_and(|seg| seg.flags.executable),
+            "an executable segment can be accepted"
+        );
+        if let Ok(seg) = parsed {
+            assert!(
+                seg.file_offset
+                    .checked_add(seg.file_size)
+                    .is_some_and(|end| end <= header.len())
+            );
+            assert!(seg.file_size as u64 <= seg.mem_size);
+            assert!(
+                seg.vaddr
+                    .checked_add(seg.mem_size)
+                    .is_some_and(|end| end < USER_LIMIT)
+            );
+            assert!(seg.vaddr >= load_base);
+            assert!(!(seg.flags.writable && seg.flags.executable));
+            assert!(seg.flags.user);
+        }
     }
 }
