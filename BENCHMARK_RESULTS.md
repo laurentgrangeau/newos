@@ -219,7 +219,7 @@ METRIC ipc.footprint.shell_bytes 6296 bytes
 
 ## On-Target AArch64 Cycle & Tail-Latency Benchmarks (Phase 3a)
 
-In addition to the 28 host-side microbenchmarks above (`crates/bench`), `crates/init/src/full.rs` executes an on-target AArch64 `CNTVCT_EL0` (`read_cycles()`) benchmark pass (`[bench-aarch64]`) at the end of `cargo xtask test --release` (QEMU `aarch64` `virt`, `-cpu cortex-a76`, 4 CPUs, `rustc 1.102.0-nightly`):
+In addition to the 28 host-side microbenchmarks above (`crates/bench`), `crates/supervisor-pd/src/full.rs` executes an on-target AArch64 `CNTVCT_EL0` (`read_cycles()`) benchmark pass (`[bench-aarch64]`) at the end of `cargo xtask test --release` (QEMU `aarch64` `virt`, `-cpu cortex-a76`, 4 CPUs, `rustc 1.102.0-nightly`):
 
 | Workload | Samples | `p50` (ticks) | `p99` (ticks) | `max` (ticks) | Notes |
 |---|---:|---:|---:|---:|---|
@@ -227,4 +227,6 @@ In addition to the 28 host-side microbenchmarks above (`crates/bench`), `crates/
 | `NotifySignal` + `NotifyWait` fastpath | 256 | `453` | `688` | `2,298` | Zero-block notification consumption |
 | `SpscRing` 4 KiB framed byte burst (`try_push_bytes`/`try_pop_bytes`) | 16 × 256 B | — | — | `28,413` total | **0 syscalls** in data path |
 
+> **What these numbers are:** counter ticks (`CNTVCT_EL0`) read inside a QEMU guest, from one run on one host. They are not hardware cycle counts, they depend on the host machine and on debug versus release builds (a debug build measured during the 2026-11 review showed an `IpcCall` `p50` of about 31,690 ticks), and no Raspberry Pi 5 measurement exists. They support no comparison with other kernels.
+>
 > Note: `p99.9` is also printed by `[bench-aarch64]` on subsequent runs. Host-side `crates/bench` measurements above remain the pre/post M2+M3 reference baseline (`rustc 1.100.0`).
