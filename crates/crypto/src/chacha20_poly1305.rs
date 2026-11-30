@@ -360,10 +360,138 @@ impl AeadCipher for OpenSshChaCha20Poly1305 {
 mod tests {
     use super::*;
 
-    // Vectors below were produced by an independent big-integer reference written from
-    // RFC 8439 and OpenSSH PROTOCOL.chacha20poly1305, first checked against the RFC 8439
-    // section 2.3.2 and 2.5.2 vectors that this module also asserts. Regenerate with
-    // `python3 crates/crypto/vectors/aead_reference.py`.
+    // The in-tree code is compared against independent implementations: the `chacha20` and
+    // `poly1305` crates (dev-dependencies). The fixed vectors in the tables below are kept
+    // as known answers, and each is also checked against those crates in the same test, so
+    // nothing here rests on a value that cannot be recomputed.
+    use ::chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+
+    /// `ChaCha20` with a 96-bit nonce (RFC 8439), from the reference crate.
+    fn reference_chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+        let mut cipher = ::chacha20::ChaCha20::new(key.into(), nonce.into());
+        cipher.seek(u64::from(counter) * 64);
+        cipher.apply_keystream(data);
+    }
+
+    /// Poly1305 over `msg` with a one-time key, from the reference crate.
+    fn reference_poly1305(otk: &[u8; 32], msg: &[u8]) -> [u8; TAG_LEN] {
+        use ::poly1305::universal_hash::KeyInit;
+        let tag = ::poly1305::Poly1305::new(otk.into()).compute_unpadded(msg);
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_slice());
+        out
+    }
+
+    /// `chacha20-poly1305@openssh.com` built from the reference crates.
+    ///
+    /// Follows `PROTOCOL.chacha20poly1305` from `OpenSSH`: the 64-bit-nonce `ChaCha20` with
+    /// the sequence number as a big-endian nonce; the second key half encrypts the length;
+    /// the first key half derives the Poly1305 key from block 0 and encrypts the payload
+    /// from block 1; the tag covers the encrypted length and payload.
+    fn reference_openssh_seal(key: &[u8; 64], seq: u64, packet: &mut [u8]) -> [u8; TAG_LEN] {
+        let nonce = seq.to_be_bytes();
+        let (main_key, header_key) = key.split_at(32);
+        let (len_field, payload) = packet.split_at_mut(4);
+
+        let mut header = ::chacha20::ChaCha20Legacy::new_from_slices(header_key, &nonce)
+            .expect("32-byte key, 8-byte nonce");
+        header.apply_keystream(len_field);
+
+        let mut main = ::chacha20::ChaCha20Legacy::new_from_slices(main_key, &nonce)
+            .expect("32-byte key, 8-byte nonce");
+        let mut poly_key = [0u8; 32];
+        main.apply_keystream(&mut poly_key);
+        main.seek(64u64);
+        main.apply_keystream(payload);
+
+        reference_poly1305(&poly_key, packet)
+    }
+
+    fn pattern(data: &mut [u8], mul: usize, add: usize) {
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * mul + add).to_le_bytes()[0];
+        }
+    }
+
+    #[test]
+    fn poly1305_matches_reference_implementation_at_every_length_up_to_300() {
+        // Empty input, every position around the 16-byte block boundary, and the packet
+        // sizes production authenticates.
+        let mut otk = [0u8; 32];
+        pattern(&mut otk, 13, 7);
+        let mut msg = [0u8; 300];
+        pattern(&mut msg, 31, 1);
+        for len in 0..=msg.len() {
+            assert_eq!(
+                poly1305_mac(&otk, &msg[..len]),
+                reference_poly1305(&otk, &msg[..len]),
+                "Poly1305 mismatch at message length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn chacha20_matches_reference_implementation_across_lengths_and_counters() {
+        let mut key = [0u8; 32];
+        pattern(&mut key, 3, 9);
+        let mut nonce = [0u8; 12];
+        pattern(&mut nonce, 17, 2);
+        let mut plain = [0u8; 300];
+        pattern(&mut plain, 7, 3);
+        // Counter 0 and 1 are the two the packet construction uses; the last value sits
+        // just below the 32-bit counter limit.
+        for counter in [0u32, 1, 2, 0x0001_0000, 0xFFFF_FFF0] {
+            for len in [0usize, 1, 31, 63, 64, 65, 127, 128, 129, 200, 300] {
+                let mut ours = plain;
+                let mut theirs = plain;
+                chacha20_xor(&key, counter, &nonce, &mut ours[..len]);
+                reference_chacha20_xor(&key, counter, &nonce, &mut theirs[..len]);
+                assert_eq!(
+                    ours, theirs,
+                    "ChaCha20 mismatch at counter {counter}, length {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn openssh_packet_matches_reference_construction_across_sizes_and_sequence_numbers() {
+        let mut key = [0u8; 64];
+        pattern(&mut key, 5, 1);
+        let cipher = OpenSshChaCha20Poly1305::new(&key);
+        // Payload sizes: the smallest packet, block boundaries, and a full-size shell packet.
+        for payload_len in [8usize, 12, 28, 60, 64, 68, 124, 252, 1024] {
+            for seq in [
+                0u64,
+                1,
+                0x0102_0304_0506_0708,
+                u64::from(u32::MAX),
+                u64::MAX,
+            ] {
+                let mut buf = [0u8; 4 + 1024];
+                let packet = &mut buf[..4 + payload_len];
+                let len_be = u32::try_from(payload_len).expect("small").to_be_bytes();
+                packet[..4].copy_from_slice(&len_be);
+                pattern(&mut packet[4..], 11, 2);
+
+                let mut theirs = [0u8; 4 + 1024];
+                let theirs = &mut theirs[..4 + payload_len];
+                theirs.copy_from_slice(packet);
+
+                let tag = cipher.seal_in_place(seq, packet);
+                let reference_tag = reference_openssh_seal(&key, seq, theirs);
+                assert_eq!(
+                    packet, theirs,
+                    "ciphertext mismatch: {payload_len} bytes, seq {seq}"
+                );
+                assert_eq!(
+                    tag, reference_tag,
+                    "tag mismatch: {payload_len} bytes, seq {seq}"
+                );
+            }
+        }
+    }
+
     fn unhex(hex: &str, out: &mut [u8]) -> usize {
         assert_eq!(hex.len() % 2, 0);
         let n = hex.len() / 2;
@@ -377,7 +505,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)] // One table of reference cases.
-    fn poly1305_matches_reference_on_boundary_and_reduction_cases() {
+    fn poly1305_known_answers_on_boundary_and_reduction_cases() {
         // (description, one-time key, message, expected tag)
         let cases: &[(&str, &str, &str, &str)] = &[
             (
@@ -511,11 +639,16 @@ mod tests {
             let mut tag = [0u8; TAG_LEN];
             assert_eq!(unhex(tag_hex, &mut tag), TAG_LEN);
             assert_eq!(poly1305_mac(&otk, &msg[..msg_len]), tag, "Poly1305: {name}");
+            assert_eq!(
+                reference_poly1305(&otk, &msg[..msg_len]),
+                tag,
+                "the reference crate disagrees with the stored tag: {name}"
+            );
         }
     }
 
     #[test]
-    fn chacha20_keystream_matches_reference_across_block_boundaries() {
+    fn chacha20_keystream_known_answer_across_block_boundaries() {
         // 200 bytes starting at block counter 1: three full blocks and a partial one.
         let mut key = [0u8; 32];
         assert_eq!(
@@ -547,12 +680,18 @@ mod tests {
             ),
             200
         );
+        let mut theirs = data;
+        reference_chacha20_xor(&key, 1, &nonce, &mut theirs);
+        assert_eq!(
+            theirs, expected,
+            "the reference crate disagrees with the stored bytes"
+        );
         chacha20_xor(&key, 1, &nonce, &mut data);
         assert_eq!(data, expected);
     }
 
     #[test]
-    fn openssh_packet_matches_reference_construction() {
+    fn openssh_packet_known_answer() {
         // Fixes the key split (first half encrypts the payload and derives the Poly1305 key,
         // second half encrypts the length), the nonce layout and the counter values.
         let mut key = [0u8; 64];
@@ -584,6 +723,13 @@ mod tests {
 
         let cipher = OpenSshChaCha20Poly1305::new(&key);
         let seq = 0x0102_0304_0506_0708_u64;
+        let mut theirs = plain;
+        let reference_tag = reference_openssh_seal(&key, seq, &mut theirs);
+        assert_eq!(
+            theirs, expected,
+            "the reference crates disagree with the stored bytes"
+        );
+        assert_eq!(reference_tag, expected_tag);
         let tag = cipher.seal_in_place(seq, &mut packet);
         assert_eq!(packet, expected);
         assert_eq!(tag, expected_tag);

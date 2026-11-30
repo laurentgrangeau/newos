@@ -23,6 +23,10 @@ zeroize = { version = "1", default-features = false, features = ["derive"], opti
 # Reference implementations for differential tests of the in-tree SHA-3 and SHAKE code.
 sha3 = "0.12"
 shake = "0.1"
+# Reference implementations for differential tests of the in-tree ChaCha20 and Poly1305
+# code. `legacy` provides the 64-bit-nonce ChaCha20 that OpenSSH's construction is defined on.
+chacha20 = { version = "0.10", features = ["legacy"] }
+poly1305 = "0.9"
 
 [lints]
 workspace = true
