@@ -1251,12 +1251,19 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
         }
         let neon_note = if *name == "newos-kernel" {
             // A check that cannot run is a failed check, not a skipped one.
-            let out = Command::new("llvm-objdump")
+            let objdump = locate_llvm_tool("llvm-objdump");
+            let out = Command::new(&objdump)
                 .args(["-d", "--triple=aarch64-unknown-none"])
                 .arg(path)
                 .output()
                 .map_err(|e| {
-                    XtaskError::io("failed to run llvm-objdump (required by audit-elf)", e)
+                    XtaskError::io(
+                        format!(
+                            "failed to run {} (required by audit-elf)",
+                            objdump.display()
+                        ),
+                        e,
+                    )
                 })?;
             if !out.status.success() {
                 return Err(XtaskError::CommandFailed {
@@ -1283,6 +1290,51 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
         );
     }
     Ok(())
+}
+
+/// Where an LLVM tool such as `llvm-objdump` lives.
+///
+/// The pinned toolchain's `llvm-tools` component is preferred: `rust-toolchain.toml` installs
+/// it everywhere, but rustup does not put it on `PATH`, so a bare `llvm-objdump` is only found
+/// on machines that happen to have a system LLVM package. Falls back to the bare name.
+fn locate_llvm_tool(tool: &str) -> PathBuf {
+    let rustc = |args: &[&str]| {
+        let out = Command::new("rustc").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    rustc(&["--print", "sysroot"])
+        .zip(rustc(&["-vV"]))
+        .and_then(|(sysroot, version)| {
+            let host = parse_rustc_host(&version)?;
+            Some(toolchain_llvm_tool_path(
+                Path::new(sysroot.trim()),
+                host,
+                tool,
+            ))
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(tool))
+}
+
+/// The `host:` triple from `rustc -vV` output.
+fn parse_rustc_host(version_verbose: &str) -> Option<&str> {
+    version_verbose
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+}
+
+/// Path of a tool shipped by the `llvm-tools` component of the toolchain at `sysroot`.
+fn toolchain_llvm_tool_path(sysroot: &Path, host: &str, tool: &str) -> PathBuf {
+    sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin")
+        .join(tool)
 }
 
 /// Floating-point arithmetic, comparison and conversion mnemonics the soft-float kernel must
@@ -1982,6 +2034,35 @@ mod tests {
             assert!(tmp.exists());
         }
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn llvm_tools_are_looked_up_in_the_toolchain_before_path() {
+        let verbose = "rustc 1.99.0-nightly (abc 2026-11-20)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0-nightly\n";
+        assert_eq!(parse_rustc_host(verbose), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(parse_rustc_host("rustc 1.99.0\nhost: \n"), None);
+        assert_eq!(parse_rustc_host("no host line here"), None);
+        assert_eq!(
+            toolchain_llvm_tool_path(
+                Path::new("/opt/toolchain"),
+                "x86_64-unknown-linux-gnu",
+                "llvm-objdump"
+            ),
+            Path::new("/opt/toolchain/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump")
+        );
+        // On a machine with the pinned toolchain (every machine that can run this test),
+        // the component copy exists and is the one chosen.
+        let chosen = locate_llvm_tool("llvm-objdump");
+        assert!(
+            chosen.is_file() && chosen.components().count() > 1,
+            "expected the toolchain's llvm-objdump, got {}",
+            chosen.display()
+        );
+        // A tool that does not exist falls back to its bare name, to be looked up on PATH.
+        assert_eq!(
+            locate_llvm_tool("llvm-no-such-tool"),
+            Path::new("llvm-no-such-tool")
+        );
     }
 
     #[test]
