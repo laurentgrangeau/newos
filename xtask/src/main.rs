@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 
 const LIMINE_BRANCH: &str = "v9.6.7-binary";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
+/// Commit the `LIMINE_BRANCH` tag pointed at when it was pinned. A moved tag is refused.
+const LIMINE_COMMIT: &str = "ee5d29cd0a8034612dcd1df3f00052480db785c5";
+/// SHA-256 of the pinned `BOOTAA64.EFI`.
+const LIMINE_EFI_SHA256: &str = "bc79bb7237ac7d57081f06bb714c5bedd0b1635645ec6c58d597e1a493999b81";
 // Soft-float target for EL1 kernel so LLVM never emits NEON/FP instructions on syscall/IRQ paths (`H2`).
 const KERNEL_TARGET_TRIPLE: &str = "aarch64-unknown-none-softfloat";
 const EFI_FILENAME: &str = "BOOTAA64.EFI";
@@ -313,18 +317,48 @@ fn audit_elf_bytes(name: &str, data: &[u8]) -> Result<ElfAuditReport, XtaskError
     })
 }
 
+/// Fewest metrics `newos-bench --json` must report.
+const BENCH_MIN_METRICS: usize = 20;
+
+/// Check `newos-bench --json` output: `{"metrics":[{"category":..,"name":..,"value":N,"unit":..},..]}`.
+/// Every metric needs a finite, non-negative number, there must be at least
+/// [`BENCH_MIN_METRICS`] of them, and they must not all be zero. Returns the metric count.
 fn check_bench_json_output(stdout: &str) -> Result<usize, XtaskError> {
-    if !stdout.contains('{') || !stdout.contains('}') {
-        return Err(XtaskError::Verification(
-            "newos-bench --json did not emit JSON output".to_string(),
-        ));
+    let fail = |why: String| XtaskError::Verification(format!("newos-bench --json: {why}"));
+    let body = stdout.trim();
+    if !body.starts_with("{\"metrics\":[") || !body.ends_with("]}") {
+        return Err(fail("output is not a `metrics` JSON object".to_string()));
     }
-    if stdout.contains("NaN") || stdout.contains("Infinity") {
-        return Err(XtaskError::Verification(
-            "newos-bench --json emitted NaN/Infinity metric".to_string(),
-        ));
+    let names = body.matches("\"name\":").count();
+    let mut values = 0usize;
+    let mut non_zero = 0usize;
+    for part in body.split("\"value\":").skip(1) {
+        let text = part.split([',', '}']).next().unwrap_or_default().trim();
+        let value: f64 = text
+            .parse()
+            .map_err(|_| fail(format!("metric value `{text}` is not a number")))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(fail(format!(
+                "metric value `{text}` is not a finite, non-negative number"
+            )));
+        }
+        if value > 0.0 {
+            non_zero += 1;
+        }
+        values += 1;
     }
-    Ok(stdout.matches("\"ns_per_op\"").count() + stdout.matches("\"ops_per_sec\"").count())
+    if values != names {
+        return Err(fail(format!("{names} metric names but {values} values")));
+    }
+    if values < BENCH_MIN_METRICS {
+        return Err(fail(format!(
+            "only {values} metrics reported, expected at least {BENCH_MIN_METRICS}"
+        )));
+    }
+    if non_zero == 0 {
+        return Err(fail("every metric is zero".to_string()));
+    }
+    Ok(values)
 }
 
 fn check_qemu_serial_log(serial_log: &str) -> Result<(), XtaskError> {
@@ -483,6 +517,16 @@ fn build_kernel(
     profile: &BuildProfile,
     mode: BuildMode,
 ) -> Result<PathBuf, XtaskError> {
+    build_kernel_in(root, profile, mode, &root.join("target"))
+}
+
+/// Build the kernel with cargo's output under `target_dir`.
+fn build_kernel_in(
+    root: &Path,
+    profile: &BuildProfile,
+    mode: BuildMode,
+    target_dir: &Path,
+) -> Result<PathBuf, XtaskError> {
     let linker_script = root.join("crates/kernel/linker-aarch64.ld");
     let rustflags = format!(
         "-C link-arg=-T{} -C relocation-model=pie -C link-arg=-pie -C link-arg=-z -C link-arg=relro -C link-arg=-z -C link-arg=now -C target-cpu={} -Z sanitizer=kcfi",
@@ -492,20 +536,23 @@ fn build_kernel(
 
     let features = profile.kernel_features().join(",");
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).env("RUSTFLAGS", rustflags).args([
-        "build",
-        "--package",
-        "newos-kernel",
-        "--no-default-features",
-        "--features",
-        &features,
-        "--target",
-        KERNEL_TARGET_TRIPLE,
-        "-Z",
-        "build-std=core,compiler_builtins",
-        "-Z",
-        "build-std-features=compiler-builtins-mem",
-    ]);
+    cmd.current_dir(root)
+        .env("RUSTFLAGS", rustflags)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .args([
+            "build",
+            "--package",
+            "newos-kernel",
+            "--no-default-features",
+            "--features",
+            &features,
+            "--target",
+            KERNEL_TARGET_TRIPLE,
+            "-Z",
+            "build-std=core,compiler_builtins",
+            "-Z",
+            "build-std-features=compiler-builtins-mem",
+        ]);
     if mode.is_release() {
         cmd.arg("--release");
     }
@@ -514,8 +561,7 @@ fn build_kernel(
         &format!("cargo build (newos-kernel {}/{features})", profile.cpu),
     )?;
 
-    Ok(root
-        .join("target")
+    Ok(target_dir
         .join(KERNEL_TARGET_TRIPLE)
         .join(mode.dir_name())
         .join("newos-kernel"))
@@ -599,7 +645,60 @@ fn ensure_limine(root: &Path) -> Result<PathBuf, XtaskError> {
         ]);
         run_checked(&mut clone, "git clone limine")?;
     }
+    verify_limine(&limine_dir)?;
     Ok(limine_dir)
+}
+
+/// First whitespace-separated token of a successful command's standard output.
+fn first_output_token(cmd: &mut Command) -> Option<String> {
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
+/// Check a bootloader checkout against the pinned commit and file digest.
+fn check_limine_pin(commit: Option<&str>, efi_sha256: Option<&str>) -> Result<(), XtaskError> {
+    match commit {
+        Some(c) if c == LIMINE_COMMIT => {}
+        Some(c) => {
+            return Err(XtaskError::Verification(format!(
+                "limine checkout is at commit {c}, expected {LIMINE_COMMIT}"
+            )));
+        }
+        None => {
+            return Err(XtaskError::Verification(
+                "could not read the limine checkout's commit (is git installed?)".to_string(),
+            ));
+        }
+    }
+    match efi_sha256 {
+        Some(d) if d == LIMINE_EFI_SHA256 => Ok(()),
+        Some(d) => Err(XtaskError::Verification(format!(
+            "{EFI_FILENAME} has SHA-256 {d}, expected {LIMINE_EFI_SHA256}"
+        ))),
+        None => Err(XtaskError::Verification(format!(
+            "could not hash {EFI_FILENAME}: neither `sha256sum` nor `shasum` is available"
+        ))),
+    }
+}
+
+/// Refuse a bootloader that is not the pinned one: it runs before the kernel.
+fn verify_limine(limine_dir: &Path) -> Result<(), XtaskError> {
+    let commit = first_output_token(
+        Command::new("git")
+            .arg("-C")
+            .arg(limine_dir)
+            .args(["rev-parse", "HEAD"]),
+    );
+    let efi = limine_dir.join(EFI_FILENAME);
+    let digest = first_output_token(Command::new("sha256sum").arg(&efi))
+        .or_else(|| first_output_token(Command::new("shasum").args(["-a", "256"]).arg(&efi)));
+    check_limine_pin(commit.as_deref(), digest.as_deref())
 }
 
 /// Format a FAT32 EFI System Partition image from staged entries and wrap it in a UEFI GPT disk.
@@ -886,40 +985,11 @@ fn run_feature_matrix(root: &Path) -> Result<(), XtaskError> {
 }
 
 fn run_host_tests(root: &Path, mode: BuildMode) -> Result<(), XtaskError> {
+    // Exactly what a plain `cargo test` runs (the workspace's default members). A hand-kept
+    // package list here once left the end-to-end test package out, so this command passed
+    // while `cargo test` failed.
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).args([
-        "test",
-        "--package",
-        "newos-crypto",
-        "--package",
-        "newos-abi",
-        "--package",
-        "newos-kernel-core",
-        "--package",
-        "newos-shell-core",
-        "--package",
-        "newos-net",
-        "--package",
-        "newos-rng",
-        "--package",
-        "newos-wdt",
-        "--package",
-        "newos-gpio",
-        "--package",
-        "newos-board",
-        "--package",
-        "newos-storage",
-        "--package",
-        "newos-usb",
-        "--package",
-        "newos-gpu",
-        "--package",
-        "newos-ai",
-        "--package",
-        "newos-key-vault",
-        "--package",
-        "newos-ssh-proto",
-    ]);
+    cmd.current_dir(root).arg("test");
     if mode.is_release() {
         cmd.arg("--release");
     }
@@ -1145,18 +1215,35 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
         let data =
             fs::read(path).map_err(|e| XtaskError::io(format!("read {}", path.display()), e))?;
         let report = audit_elf_bytes(name, &data)?;
-        let neon_note = if *name == "newos-kernel"
-            && let Ok(out) = Command::new("llvm-objdump")
+        // The kernel must have a RELRO segment. The protection-domain images do not have
+        // one yet (their linker scripts keep relocated data in the writable segment and the
+        // loader has no read-only-after-relocation step), so for them it is reported, loudly,
+        // rather than required.
+        if !report.has_relro {
+            if *name == "newos-kernel" {
+                return Err(XtaskError::ElfAudit {
+                    binary: (*name).to_string(),
+                    reason: "no PT_GNU_RELRO segment".into(),
+                });
+            }
+            println!("[audit-elf] WARNING: {name} has no PT_GNU_RELRO segment");
+        }
+        let neon_note = if *name == "newos-kernel" {
+            // A check that cannot run is a failed check, not a skipped one.
+            let out = Command::new("llvm-objdump")
                 .args(["-d", "--triple=aarch64-unknown-none"])
                 .arg(path)
                 .output()
-            && out.status.success()
-        {
-            let dis = String::from_utf8_lossy(&out.stdout);
-            let fp_hits = dis
-                .lines()
-                .filter(|l| l.contains("\tfmul\t") || l.contains("\tfadd\t"))
-                .count();
+                .map_err(|e| {
+                    XtaskError::io("failed to run llvm-objdump (required by audit-elf)", e)
+                })?;
+            if !out.status.success() {
+                return Err(XtaskError::CommandFailed {
+                    label: "llvm-objdump".into(),
+                    status: out.status,
+                });
+            }
+            let fp_hits = count_fp_arithmetic(&String::from_utf8_lossy(&out.stdout));
             if fp_hits > 0 {
                 return Err(XtaskError::ElfAudit {
                     binary: "newos-kernel".into(),
@@ -1177,6 +1264,29 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
     Ok(())
 }
 
+/// Floating-point arithmetic, comparison and conversion mnemonics the soft-float kernel must
+/// never contain. Saving and restoring a domain's FP registers (`stp`/`ldp` of `q` registers,
+/// `fmov` between general and FP registers, `msr fpcr`) is not arithmetic and is allowed.
+const FP_ARITHMETIC_MNEMONICS: &[&str] = &[
+    "fadd", "fsub", "fmul", "fdiv", "fmadd", "fmsub", "fnmadd", "fnmsub", "fnmul", "fsqrt", "fabs",
+    "fneg", "fcmp", "fcmpe", "fccmp", "fcsel", "fmax", "fmin", "fmaxnm", "fminnm", "scvtf",
+    "ucvtf", "fcvt", "fcvtzs", "fcvtzu", "fcvtas", "fcvtau", "fcvtms", "fcvtmu", "fcvtns",
+    "fcvtnu", "fcvtps", "fcvtpu", "frinta", "frinti", "frintm", "frintn", "frintp", "frintx",
+    "frintz",
+];
+
+/// Count disassembly lines whose mnemonic is floating-point arithmetic.
+fn count_fp_arithmetic(disassembly: &str) -> usize {
+    disassembly
+        .lines()
+        .filter(|line| {
+            // `   addr:  <hex bytes>  \tmnemonic\toperands`
+            line.split('\t')
+                .any(|field| FP_ARITHMETIC_MNEMONICS.contains(&field.trim()))
+        })
+        .count()
+}
+
 /// Run `newos-bench --json` and verify output is valid JSON containing non-zero finite metrics.
 fn run_bench_check(root: &Path) -> Result<(), XtaskError> {
     let output = Command::new("cargo")
@@ -1193,7 +1303,7 @@ fn run_bench_check(root: &Path) -> Result<(), XtaskError> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let metric_count = check_bench_json_output(&stdout)?;
     println!(
-        "[bench-check] newos-bench --json passed ({} bytes, {} numeric metric fields, 0 NaN/Inf)",
+        "[bench-check] newos-bench --json passed ({} bytes, {} metrics, all finite, not all zero)",
         stdout.len(),
         metric_count
     );
@@ -1224,24 +1334,48 @@ fn run_qemu_matrix(root: &Path, mode: BuildMode) -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// Verify deterministic reproducible builds of `newos-kernel` (two builds produce identical bytes).
+/// Verify that two independent builds of `newos-kernel` are byte-identical. Each build
+/// starts from an empty target directory of its own: building twice into one directory only
+/// shows that cargo does not rebuild what is already there.
 fn run_repro_check(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskError> {
     let profile = resolve_profile(root, args, TargetBoard::QemuVirt)?;
-    let p1 = build_kernel(root, &profile, mode)?;
-    let b1 = fs::read(&p1).map_err(|e| XtaskError::io("read build 1", e))?;
-    let p2 = build_kernel(root, &profile, mode)?;
-    let b2 = fs::read(&p2).map_err(|e| XtaskError::io("read build 2", e))?;
-    if b1 != b2 {
-        return Err(XtaskError::Verification(
-            "repro-check FAILED: two builds of newos-kernel differed!".to_string(),
-        ));
+    let mut builds = Vec::new();
+    for name in ["repro-a", "repro-b"] {
+        let dir = root.join("target").join(name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| XtaskError::io(format!("failed to clean {}", dir.display()), e))?;
+        }
+        let elf = build_kernel_in(root, &profile, mode, &dir)?;
+        builds.push(fs::read(&elf).map_err(|e| XtaskError::io("read kernel build", e))?);
     }
-    let crc = gpt::crc32(&b1);
+    compare_repro_builds(&builds[0], &builds[1])?;
+    let crc = gpt::crc32(&builds[0]);
     println!(
-        "[repro-check] newos-kernel reproducible build OK (size={} bytes, crc32={crc:#010x})",
-        b1.len()
+        "[repro-check] newos-kernel: two clean builds are identical (size={} bytes, crc32={crc:#010x})",
+        builds[0].len()
     );
     Ok(())
+}
+
+/// Compare two kernel builds, reporting where they first differ.
+fn compare_repro_builds(a: &[u8], b: &[u8]) -> Result<(), XtaskError> {
+    if a == b {
+        return Ok(());
+    }
+    let first = a.iter().zip(b).position(|(x, y)| x != y);
+    Err(XtaskError::Verification(match first {
+        Some(off) => format!(
+            "repro-check FAILED: two clean builds of newos-kernel differ (sizes {} and {}, first difference at byte {off:#x})",
+            a.len(),
+            b.len()
+        ),
+        None => format!(
+            "repro-check FAILED: two clean builds of newos-kernel differ in size ({} and {} bytes)",
+            a.len(),
+            b.len()
+        ),
+    }))
 }
 
 /// Nightly endurance soak: run `N` consecutive 4-core QEMU boot + chaos cycles.
@@ -1741,12 +1875,75 @@ mod tests {
 
     #[test]
     fn check_bench_json_output_validates_json_and_rejects_nan() {
-        let ok = check_bench_json_output(r#"{"ns_per_op": 12.5, "ops_per_sec": 80000000}"#)
-            .expect("valid json");
-        assert_eq!(ok, 2);
+        let metric = |name: &str, value: &str| {
+            format!(r#"{{"category":"ipc","name":"{name}","value":{value},"unit":"ns/op"}}"#)
+        };
+        let report = |values: &[&str]| {
+            let items: Vec<String> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| metric(&format!("m{i}"), v))
+                .collect();
+            format!("{{\"metrics\":[{}]}}\n", items.join(","))
+        };
+        let mut good = vec!["12.50"; BENCH_MIN_METRICS];
+        good[3] = "0";
+        assert_eq!(
+            check_bench_json_output(&report(&good)).ok(),
+            Some(BENCH_MIN_METRICS)
+        );
+
         assert!(check_bench_json_output("plain text").is_err());
-        assert!(check_bench_json_output(r#"{"ns_per_op": NaN}"#).is_err());
-        assert!(check_bench_json_output(r#"{"ops_per_sec": Infinity}"#).is_err());
+        // The format the old check looked for is not what the tool prints.
+        assert!(
+            check_bench_json_output(r#"{"ns_per_op": 12.5, "ops_per_sec": 80000000}"#).is_err()
+        );
+        let mut nan = good.clone();
+        nan[0] = "NaN";
+        assert!(check_bench_json_output(&report(&nan)).is_err());
+        let mut inf = good.clone();
+        inf[0] = "inf";
+        assert!(check_bench_json_output(&report(&inf)).is_err());
+        let mut negative = good.clone();
+        negative[0] = "-1.00";
+        assert!(check_bench_json_output(&report(&negative)).is_err());
+        // Too few metrics, and metrics that are all zero.
+        assert!(check_bench_json_output(&report(&good[..BENCH_MIN_METRICS - 1])).is_err());
+        assert!(check_bench_json_output(&report(&vec!["0.00"; BENCH_MIN_METRICS])).is_err());
+    }
+
+    #[test]
+    fn fp_arithmetic_is_counted_but_register_moves_are_not() {
+        let dis = "ffff0000: 1e222820     \tfadd\ts0, s1, s2\n\
+                   ffff0004: 1e620020     \tscvtf\td0, w1\n\
+                   ffff0008: 1e602020     \tfcmp\td1, d0\n\
+                   ffff000c: ad000be1     \tstp\tq1, q2, [sp]\n\
+                   ffff0010: 9e670000     \tfmov\td0, x0\n\
+                   ffff0014: d51b4400     \tmsr\tFPCR, x0\n\
+                   ffff0018: 8b010000     \tadd\tx0, x0, x1\n";
+        assert_eq!(count_fp_arithmetic(dis), 3);
+        assert_eq!(count_fp_arithmetic(""), 0);
+    }
+
+    #[test]
+    fn a_bootloader_other_than_the_pinned_one_is_refused() {
+        assert!(check_limine_pin(Some(LIMINE_COMMIT), Some(LIMINE_EFI_SHA256)).is_ok());
+        let other_commit = "0".repeat(40);
+        assert!(check_limine_pin(Some(&other_commit), Some(LIMINE_EFI_SHA256)).is_err());
+        let other_digest = "0".repeat(64);
+        assert!(check_limine_pin(Some(LIMINE_COMMIT), Some(&other_digest)).is_err());
+        // A check that could not be made is a failure.
+        assert!(check_limine_pin(None, Some(LIMINE_EFI_SHA256)).is_err());
+        assert!(check_limine_pin(Some(LIMINE_COMMIT), None).is_err());
+    }
+
+    #[test]
+    fn differing_kernel_builds_are_reported_with_the_first_difference() {
+        assert!(compare_repro_builds(b"same", b"same").is_ok());
+        let err = compare_repro_builds(b"abcd", b"abXd").expect_err("must differ");
+        assert!(err.to_string().contains("0x2"), "{err}");
+        let err = compare_repro_builds(b"abc", b"abcd").expect_err("must differ");
+        assert!(err.to_string().contains("size"), "{err}");
     }
 
     #[test]
