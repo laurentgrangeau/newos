@@ -156,7 +156,7 @@ sequenceDiagram
         Supervisor->>Supervisor: Run CAOS (dedup/rollback/seal) & typed pipeline self-test
         Supervisor->>HAL: Probe NIC via BOOTSTRAP_NET_MMIO -> EL0 live DHCPv4 & ICMP ping (or smoltcp check)
         Supervisor->>HAL: Phase 1 self-tests (NotifyWait, SleepUntil, IrqBind/IrqAck, MmioMap)
-        Supervisor->>HAL: Phase 2 2-cycle chaos respawn & exact zero-leak reclamation (0xDEAD_C0DE -> DomainRespawn)
+        Supervisor->>HAL: Phase 2 repeated chaos respawn & exact zero-leak reclamation (0xDEAD_C0DE -> DomainRespawn)
         Supervisor->>Supervisor: Phase 3a on-target AArch64 CNTVCT_EL0 benchmarks ([bench-aarch64])
         Supervisor->>HAL: trigger_user_fault() (deliberate EL0 udf #0)
         HAL->>Supervisor: Signal BOOTSTRAP_FAULT_NOTIF & redirect to supervisor_recover()

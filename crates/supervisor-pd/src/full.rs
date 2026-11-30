@@ -1221,25 +1221,37 @@ fn run_phase2_worker_chaos_selftest(
         out.flush();
         newos_user_rt::exit(ShutdownStatus::Failed);
     }
-    // Deliberately crash `worker` twice via `udf #0` (`0xDEAD_C0DE`), verify fault notification +
+    // Deliberately crash `worker` at least twice via `udf #0` (`0xDEAD_C0DE`), verify fault notification +
     // `DomainGetFaultInfo`, verify `DomainRespawn` restores IPC service, and prove exact 0-frame leak.
-    let mut rem_after_cycle = [0u64; 2];
-    for (cycle, rem_slot) in rem_after_cycle.iter_mut().enumerate() {
-        *rem_slot = run_phase2_worker_cycle(cycle, log_rx, out);
+    //
+    // Other domains may still be starting and taking frames of their own while this runs, so
+    // one unequal pair of readings proves nothing. A leak costs frames on every cycle and so
+    // never gives two equal readings in a row; a neighbour's one-off allocation stops
+    // disturbing the readings once it has happened. The test repeats until two consecutive
+    // cycles agree and fails if none do within `MAX_CYCLES`.
+    const MAX_CYCLES: usize = 6;
+    let mut readings = [0u64; MAX_CYCLES];
+    let mut taken = 0usize;
+    let mut stable = false;
+    while taken < MAX_CYCLES && !stable {
+        let remaining = run_phase2_worker_cycle(taken, log_rx, out);
+        stable = taken > 0 && readings[taken - 1] == remaining;
+        readings[taken] = remaining;
+        taken += 1;
     }
-    if rem_after_cycle[0] != rem_after_cycle[1] {
+    if !stable {
         let _ = writeln!(
             out,
-            "[supervisor-pd] FAIL: Phase 2 frame leak across respawn cycles ({} != {})",
-            rem_after_cycle[0], rem_after_cycle[1]
+            "[supervisor-pd] FAIL: Phase 2 frame leak across respawn cycles ({:?})",
+            &readings[..taken]
         );
         out.flush();
         newos_user_rt::exit(ShutdownStatus::Failed);
     }
     let _ = writeln!(
         out,
-        "[supervisor-pd] Phase 2 chaos respawn & zero-leak reclamation (2 cycles, remaining_frames={}): OK",
-        rem_after_cycle[1]
+        "[supervisor-pd] Phase 2 chaos respawn & zero-leak reclamation ({taken} cycles, remaining_frames={}): OK",
+        readings[taken - 1]
     );
 }
 

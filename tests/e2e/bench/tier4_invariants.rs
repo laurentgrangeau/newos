@@ -1,10 +1,11 @@
-//! Tier 4 (Acceptance Invariants) E2E tests verifying `ORIGINAL_REQUEST.md` acceptance criteria:
-//! 1. Post-optimization kernel execution is strictly faster than baseline.
-//! 2. Post-optimization shell execution is strictly faster than baseline.
-//! 3. Post-optimization IPC consumption is strictly reduced compared to baseline.
+//! Tier 4 checks on the numbers recorded in `BENCHMARK_RESULTS.md`:
+//! 1. The recorded post-optimization kernel figures are lower than the recorded baseline.
+//! 2. The recorded post-optimization shell figures are lower than the recorded baseline.
+//! 3. The recorded post-optimization IPC counts are lower than the recorded baseline.
 //!
-//! Intentionally RED before M4 records post-optimization results in `BENCHMARK_RESULTS.md`,
-//! and GREEN once M4 completes.
+//! These read a hand-maintained document. They measure nothing and cannot detect a
+//! performance regression in the code; they only keep the document consistent with what
+//! it claims. Fresh measurements come from `cargo xtask bench-check`.
 
 use std::fs;
 
@@ -27,22 +28,22 @@ fn load_baseline_and_post_opt() -> (
 }
 
 #[test]
-fn tier4_invariant_post_opt_kernel_faster_than_baseline() {
+fn tier4_recorded_results_claim_kernel_faster_than_baseline() {
     let (baseline, post_opt) = load_baseline_and_post_opt();
     verify_kernel_faster(&baseline, &post_opt)
-        .unwrap_or_else(|e| panic!("Acceptance Criterion failed (faster kernel): {e}"));
+        .unwrap_or_else(|e| panic!("Recorded results inconsistent (faster kernel): {e}"));
 }
 
 #[test]
-fn tier4_invariant_post_opt_shell_faster_than_baseline() {
+fn tier4_recorded_results_claim_shell_faster_than_baseline() {
     let (baseline, post_opt) = load_baseline_and_post_opt();
     verify_shell_faster(&baseline, &post_opt)
-        .unwrap_or_else(|e| panic!("Acceptance Criterion failed (faster shell): {e}"));
+        .unwrap_or_else(|e| panic!("Recorded results inconsistent (faster shell): {e}"));
 }
 
 #[test]
-fn tier4_invariant_post_opt_ipc_consumption_strictly_reduced() {
+fn tier4_recorded_results_claim_ipc_consumption_reduced() {
     let (baseline, post_opt) = load_baseline_and_post_opt();
     verify_ipc_reduced(&baseline, &post_opt)
-        .unwrap_or_else(|e| panic!("Acceptance Criterion failed (reduced IPC): {e}"));
+        .unwrap_or_else(|e| panic!("Recorded results inconsistent (reduced IPC): {e}"));
 }

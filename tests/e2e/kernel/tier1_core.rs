@@ -66,7 +66,7 @@ fn tier1_abi_rights_union_attenuate_contains() {
 }
 
 #[test]
-fn tier1_abi_syscall_number_roundtrip_all_14() {
+fn tier1_abi_syscall_numbers_are_pinned_and_contiguous() {
     let expected = [
         (1, SyscallNumber::DebugWrite),
         (2, SyscallNumber::Yield),
@@ -87,10 +87,27 @@ fn tier1_abi_syscall_number_roundtrip_all_14() {
         assert_eq!(variant as u64, raw);
         assert_eq!(SyscallNumber::from_u64(raw), Some(variant));
     }
+    // The table above pins the oldest numbers. The rest are checked by scanning, so the
+    // test does not go stale when a system call is added: every accepted number must map
+    // back to itself, and the accepted numbers must be exactly 1..=42 with nothing beyond.
+    let accepted: Vec<u64> = (0..=u64::from(u16::MAX))
+        .filter(|&raw| {
+            SyscallNumber::from_u64(raw).is_some_and(|sc| {
+                assert_eq!(
+                    sc as u64, raw,
+                    "system call number {raw} decodes to another"
+                );
+                true
+            })
+        })
+        .collect();
+    assert_eq!(accepted, (1..=42).collect::<Vec<u64>>());
+    assert_eq!(SyscallNumber::from_u64(u64::MAX), None);
+    assert_eq!(SyscallNumber::from_u64((1 << 32) | 1), None);
 }
 
 #[test]
-fn tier1_abi_sys_error_roundtrip_all_7() {
+fn tier1_abi_sys_errors_are_pinned_and_contiguous() {
     let expected = [
         (1, SysError::InvalidCapability),
         (2, SysError::InsufficientRights),
@@ -104,6 +121,11 @@ fn tier1_abi_sys_error_roundtrip_all_7() {
         assert_eq!(variant as u64, raw);
         assert_eq!(SysError::from_u64(raw), Some(variant));
     }
+    let accepted: Vec<u64> = (0..=u64::from(u16::MAX))
+        .filter(|&raw| SysError::from_u64(raw).is_some())
+        .collect();
+    assert_eq!(accepted, (1..=7).collect::<Vec<u64>>());
+    assert_eq!(SysError::from_u64(u64::MAX), None);
 }
 
 #[test]

@@ -147,16 +147,34 @@ proptest! {
     }
 
     #[test]
-    fn prop_sha3_and_shake256_are_deterministic(
-        data in prop::collection::vec(any::<u8>(), 0..512),
-        out_len in 1usize..128,
+    fn prop_sha3_input_sensitivity_and_shake256_prefix_consistency(
+        data in prop::collection::vec(any::<u8>(), 1..512),
+        flip in any::<usize>(),
+        flip_bit in 0u8..8,
+        short_len in 1usize..200,
+        extra in 1usize..200,
     ) {
-        prop_assert_eq!(sha3_512(&data), sha3_512(&data));
-        let mut a = vec![0u8; out_len];
-        let mut b = vec![0u8; out_len];
-        shake256(&data, &mut a);
-        shake256(&data, &mut b);
-        prop_assert_eq!(a, b);
+        // Changing any one input bit, or appending a byte, changes the digest. (The fixed
+        // answers for known inputs are checked in the crypto crate's own tests.)
+        let digest = sha3_512(&data);
+        let mut flipped = data.clone();
+        let idx = flip % flipped.len();
+        flipped[idx] ^= 1u8 << flip_bit;
+        prop_assert_ne!(digest, sha3_512(&flipped));
+        let mut longer = data.clone();
+        longer.push(0);
+        prop_assert_ne!(digest, sha3_512(&longer));
+
+        // SHAKE256 is an extendable output: asking for fewer bytes gives a prefix of the
+        // longer answer, including across the 136-byte block boundary.
+        let mut short = vec![0u8; short_len];
+        let mut long = vec![0u8; short_len + extra];
+        shake256(&data, &mut short);
+        shake256(&data, &mut long);
+        prop_assert_eq!(&short[..], &long[..short_len]);
+        let mut other = vec![0u8; short_len + extra];
+        shake256(&flipped, &mut other);
+        prop_assert_ne!(&long[..], &other[..]);
     }
 
     #[test]

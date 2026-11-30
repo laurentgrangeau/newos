@@ -1229,7 +1229,7 @@ fn workspace_crate_dirs(root: &std::path::Path) -> Vec<(&'static str, String)> {
 }
 
 #[test]
-fn t2_safety_forbid_unsafe_code_on_all_8_safe_crates() {
+fn t2_safety_forbid_unsafe_code_on_every_safe_crate() {
     // The crates are discovered, not listed: a hand-kept list of eight once left most of
     // the workspace unchecked.
     let root = find_repo_root();
