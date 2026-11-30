@@ -35,6 +35,16 @@ const BURST_COMMANDS: usize = 150;
 const SILENT_CLIENT_MIN: Duration = Duration::from_secs(15);
 const SILENT_CLIENT_MAX: Duration = Duration::from_secs(90);
 
+/// Protection domains the full QEMU profile runs; `domains` must list each.
+const LISTED_DOMAINS: [&str; 6] = [
+    "newos-supervisor-pd",
+    "newos-shell-pd",
+    "newos-worker-pd",
+    "newos-net-pd",
+    "newos-key-pd",
+    "newos-ssh-pd",
+];
+
 /// What `net-pd` prints once its non-cacheable descriptor-ring page is mapped and verified.
 const DMA_RING_PAGE_READY: &str = "[net-pd] DMA ring page ready";
 
@@ -400,6 +410,36 @@ pub fn run(
     //    is complete (nothing left over from the earlier sessions corrupts it).
     authorized_session(client, keys, &fingerprint, port, work, "relogin", 3)?;
     println!("[ssh-test] second authorized login after refused sessions: OK");
+
+    // The shell's `domains` command lists what the kernel reports, by image name. The client
+    // stops reading after a short idle period, so a slow reply is retried like a login.
+    let mut missing = String::new();
+    for attempt in 1..=3 {
+        let listing = run_client(
+            client,
+            &keys.authorized,
+            &fingerprint,
+            port,
+            "domains\n",
+            work,
+            &format!("domains-{attempt}"),
+        )?;
+        missing = LISTED_DOMAINS
+            .iter()
+            .find(|name| !listing.stdout.contains(**name))
+            .map(|name| format!("`{name}` is not listed: {}", listing.stdout.trim()))
+            .unwrap_or_default();
+        if missing.is_empty() {
+            break;
+        }
+    }
+    if !missing.is_empty() {
+        return Err(XtaskError::Qemu(format!("ssh-test (domains): {missing}")));
+    }
+    println!(
+        "[ssh-test] `domains` lists all {} protection domains: OK",
+        LISTED_DOMAINS.len()
+    );
 
     // 5. A client that connects and never speaks holds the one session only for the login
     //    grace period; after that the guest drops it and serves the next client.

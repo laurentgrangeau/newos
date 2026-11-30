@@ -1031,6 +1031,8 @@ pub struct SysInfo {
     pub online_cpus: u16,
     pub domain_count: u16,
     pub interactive_shell: bool,
+    /// Role of the domain in each slot ([`newos_abi::sys_info_roles`]).
+    pub domain_roles: u32,
 }
 
 /// Non-blocking 1-byte read from the debug serial console using an explicit `Console` cap (`Rights::READ`).
@@ -1057,6 +1059,7 @@ const fn decode_sys_info(raw: u64) -> SysInfo {
         online_cpus: (raw & 0xFFFF) as u16,
         domain_count: ((raw >> 16) & 0xFFFF) as u16,
         interactive_shell: ((raw >> 32) & 1) != 0,
+        domain_roles: ((raw >> newos_abi::sys_info_roles::SHIFT) & 0x00FF_FFFF) as u32,
     }
 }
 
@@ -1247,6 +1250,10 @@ macro_rules! forward_shell_host_syscalls {
                 domain_count: info.domain_count,
                 interactive_shell: info.interactive_shell,
             }
+        }
+
+        fn domain_roles(&mut self) -> u32 {
+            $crate::sys_info().domain_roles
         }
 
         fn ipc_send(

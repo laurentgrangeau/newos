@@ -700,9 +700,13 @@ fn handle_sys_info_syscall(cur_pd: usize, a0: u64) -> Result<u64, SysError> {
         .lock()
         .validate_power_for(cur_pd, CapId::new(a0), Rights::READ);
     allowed.map(|()| {
-        let domain_count = DOMAINS.lock().active_count() as u64;
+        let (domain_count, roles) = {
+            let table = DOMAINS.lock();
+            (table.active_count() as u64, table.role_table())
+        };
         let base = SYS_INFO_PACKED.load(Ordering::Acquire);
         base | ((domain_count & 0xFFFF) << 16)
+            | (u64::from(roles) << newos_abi::sys_info_roles::SHIFT)
     })
 }
 

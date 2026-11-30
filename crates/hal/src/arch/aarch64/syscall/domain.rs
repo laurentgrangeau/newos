@@ -132,6 +132,18 @@ impl DomainTable {
         self.domains.iter().filter(|d| d.is_some()).count()
     }
 
+    /// Which role runs in which slot, in the `SysInfo` role-table encoding.
+    pub(super) fn role_table(&self) -> u32 {
+        self.domains
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, dom)| {
+                dom.as_ref()
+                    .map(|d| newos_abi::sys_info_roles::encode(slot, d.role.to_abi()))
+            })
+            .fold(0, |table, entry| table | entry)
+    }
+
     #[inline]
     pub(super) fn set_wait_state(&mut self, pd_id: usize, new_state: WaitState) {
         let Some(dom) = self.domains.get_mut(pd_id).and_then(Option::as_mut) else {

@@ -482,7 +482,7 @@ pub enum SyscallNumber {
     MmioRead32 = 10,
     /// Non-blocking 1-byte read from the early debug serial console: `(console_cap)` (`Rights::READ`).
     DebugRead = 11,
-    /// Read packed system info `(power_cap)` (`Rights::READ`) -> `(interactive << 32) | (domain_count << 16) | online_cpus`.
+    /// Read packed system info `(power_cap)` (`Rights::READ`) -> `(role_table << 40) | (interactive << 32) | (domain_count << 16) | online_cpus` (see [`sys_info_roles`]).
     SysInfo = 12,
     /// Capability-scoped 32-bit MMIO write `(mmio_cap_id, byte_offset, value)` for EL0 drivers.
     MmioWrite32 = 13,
@@ -646,6 +646,42 @@ pub enum DomainRoleId {
     Net = 3,
     Key = 4,
     Ssh = 5,
+}
+
+/// Layout of the role table in the upper bits of the `SysInfo` word: three bits per
+/// protection-domain slot, `0` for an empty slot and `role + 1` for an active one.
+pub mod sys_info_roles {
+    use super::DomainRoleId;
+
+    /// Bit position of slot 0's entry in the `SysInfo` word.
+    pub const SHIFT: u32 = 40;
+    /// Bits per slot.
+    pub const BITS_PER_SLOT: u32 = 3;
+    /// Number of slots the table can describe.
+    pub const MAX_SLOTS: usize = 8;
+
+    /// Table entry for an active domain of `role` in `slot` (0 if the slot is out of range).
+    #[must_use]
+    pub const fn encode(slot: usize, role: DomainRoleId) -> u32 {
+        if slot >= MAX_SLOTS {
+            return 0;
+        }
+        ((role as u32) + 1) << (slot as u32 * BITS_PER_SLOT)
+    }
+
+    /// Role of the active domain in `slot`, if any.
+    #[must_use]
+    pub const fn decode(table: u32, slot: usize) -> Option<DomainRoleId> {
+        if slot >= MAX_SLOTS {
+            return None;
+        }
+        let entry = (table >> (slot as u32 * BITS_PER_SLOT)) & 0b111;
+        if entry == 0 {
+            None
+        } else {
+            DomainRoleId::from_u64(entry as u64 - 1)
+        }
+    }
 }
 
 impl DomainRoleId {
@@ -2384,5 +2420,29 @@ mod tests {
             assert_eq!(key_ipc::decode_chunk_req(req, base_op), Some(([0u8; 7], 0)));
             assert_eq!(key_ipc::decode_chunk_req(0, base_op), None);
         }
+    }
+
+    #[test]
+    fn sys_info_role_table_roundtrips_every_slot_and_role() {
+        use super::sys_info_roles::{MAX_SLOTS, decode, encode};
+        let roles = [
+            DomainRoleId::Supervisor,
+            DomainRoleId::Shell,
+            DomainRoleId::Worker,
+            DomainRoleId::Net,
+            DomainRoleId::Key,
+            DomainRoleId::Ssh,
+        ];
+        let mut table = 0u32;
+        for (slot, role) in roles.iter().enumerate() {
+            table |= encode(slot, *role);
+        }
+        for (slot, role) in roles.iter().enumerate() {
+            assert_eq!(decode(table, slot), Some(*role));
+        }
+        assert_eq!(decode(table, 6), None, "empty slot");
+        assert_eq!(decode(table, MAX_SLOTS), None, "slot outside the table");
+        assert_eq!(encode(MAX_SLOTS, DomainRoleId::Ssh), 0);
+        assert!(u64::from(table) << super::sys_info_roles::SHIFT >> 40 == u64::from(table));
     }
 }
