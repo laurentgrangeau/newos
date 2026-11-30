@@ -13,7 +13,13 @@
 //! ```
 
 use crate::SysError;
+#[cfg(not(loom))]
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+// Under `--cfg loom` (`cargo xtask loom`) the ring is built on loom's instrumented atomics,
+// so the model checker can explore every thread interleaving and every value a relaxed load
+// is allowed to return. Nothing else about the ring changes.
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[repr(C, align(64))]
 struct ConsumerLine {
@@ -69,6 +75,7 @@ impl<const N: usize> SpscRing<N> {
 
     const FRAME_MAGIC: u64 = 0x5249_4E47;
 
+    #[cfg(not(loom))]
     #[must_use]
     pub const fn new() -> Self {
         let () = Self::ASSERT_POW2;
@@ -82,6 +89,24 @@ impl<const N: usize> SpscRing<N> {
                 cached_head: AtomicUsize::new(0),
             },
             slots: [const { AtomicU64::new(0) }; N],
+        }
+    }
+
+    /// Model-checking build: loom's atomics cannot be created in a `const fn`.
+    #[cfg(loom)]
+    #[must_use]
+    pub fn new() -> Self {
+        let () = Self::ASSERT_POW2;
+        Self {
+            consumer: ConsumerLine {
+                head: AtomicUsize::new(0),
+                cached_tail: AtomicUsize::new(0),
+            },
+            producer: ProducerLine {
+                tail: AtomicUsize::new(0),
+                cached_head: AtomicUsize::new(0),
+            },
+            slots: core::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -804,35 +829,252 @@ mod tests {
         assert!(ring.is_empty());
     }
 
+    /// Model-checked tests (`cargo xtask loom`). Each closure is run once for every execution
+    /// loom constructs: thread interleavings, and the older values that loads without a
+    /// happens-before edge are allowed to observe.
+    ///
+    /// Two properties of loom shape these tests, both found by breaking the ring on purpose:
+    ///
+    /// - After a thread calls `yield_now`, loom stops offering it stale values. A consumer
+    ///   that spins with `yield_now` until data arrives therefore never sees a stale slot,
+    ///   and a publish weakened to `Relaxed` goes unnoticed. The models below make a fixed
+    ///   number of attempts and never yield.
+    /// - loom remembers only the last access to each atomic. A thread that loads its own
+    ///   index and then stores it (which is what every push and pop does) hides the other
+    ///   thread's earlier load. With the consumer on the main thread loom ran exactly one
+    ///   execution; with the producer there it finds the others. So the producer runs on
+    ///   the main thread, and every model also records which outcomes it reached and fails
+    ///   if an expected one is missing, so a search that silently shrinks cannot pass.
+    ///
+    /// This is a bounded search of small scenarios, not a proof of the ring.
     #[cfg(loom)]
-    #[test]
-    fn loom_spsc_ring_acquire_release_interleavings() {
+    mod loom_model {
+        extern crate std;
+
+        use super::super::SpscRing;
         use loom::sync::Arc;
         use loom::thread;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::vec::Vec;
 
-        loom::model(|| {
-            let ring = Arc::new(SpscRing::<4>::new());
-            let prod = Arc::clone(&ring);
-            let t = thread::spawn(move || {
-                for v in 1u64..=3 {
-                    while prod.try_push(v).is_err() {
+        /// Run `f` under the model checker, then require that the outcomes it recorded in
+        /// `reached` (one bit per outcome) are exactly `expected`.
+        fn check(
+            reached: &'static AtomicUsize,
+            expected: usize,
+            f: impl Fn() + Sync + Send + 'static,
+        ) {
+            let executions = std::sync::Arc::new(AtomicUsize::new(0));
+            let counter = std::sync::Arc::clone(&executions);
+            loom::model::Builder::new().check(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                f();
+            });
+            let explored = executions.load(Ordering::Relaxed);
+            let reached = reached.load(Ordering::Relaxed);
+            std::println!("loom explored {explored} executions, outcomes {reached:#b}");
+            assert_eq!(
+                reached, expected,
+                "loom reached outcomes {reached:#b}, expected {expected:#b} ({explored} executions)"
+            );
+        }
+
+        fn record(reached: &AtomicUsize, outcome: usize) {
+            reached.fetch_or(1 << outcome, Ordering::Relaxed);
+        }
+
+        /// Put the indices one step before the wrap point, single-threaded.
+        fn advance_to_wrap_point(ring: &SpscRing<4>) {
+            for v in 0..3u64 {
+                assert!(ring.try_push(v).is_ok());
+                assert_eq!(ring.try_pop(), Some(v));
+            }
+        }
+
+        /// Run `consume` on a spawned thread while `produce` runs here, and return what
+        /// each reported.
+        fn race<const N: usize, P, C: Send + 'static>(
+            ring: &Arc<SpscRing<N>>,
+            produce: fn(&SpscRing<N>) -> P,
+            consume: fn(&SpscRing<N>) -> C,
+        ) -> (P, C) {
+            let other = Arc::clone(ring);
+            let t = thread::spawn(move || consume(&other));
+            let produced = produce(ring);
+            let Ok(consumed) = t.join() else {
+                panic!("consumer thread panicked");
+            };
+            (produced, consumed)
+        }
+
+        /// Everything still in the ring, appended to what the consumer already took.
+        fn with_remainder<const N: usize>(mut seen: Vec<u64>, ring: &SpscRing<N>) -> Vec<u64> {
+            while let Some(word) = ring.try_pop() {
+                seen.push(word);
+            }
+            seen
+        }
+
+        const WORDS: [u64; 2] = [0xA1, 0xA2];
+        const BATCH: [u64; 3] = [0xB1, 0xB2, 0xB3];
+
+        fn push_words(ring: &SpscRing<4>) {
+            for word in WORDS {
+                assert!(
+                    ring.try_push(word).is_ok(),
+                    "a ring with room refused a word"
+                );
+            }
+        }
+
+        /// Three attempts, no retry, no yield: whatever is visible at each moment.
+        fn pop_three_times(ring: &SpscRing<4>) -> Vec<u64> {
+            (0..3).filter_map(|_| ring.try_pop()).collect()
+        }
+
+        fn push_batch(ring: &SpscRing<4>) -> usize {
+            ring.try_push_slice(&BATCH)
+        }
+
+        fn pop_two_batches(ring: &SpscRing<4>) -> Vec<u64> {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let mut buf = [0u64; 3];
+                let n = ring.try_pop_slice(&mut buf);
+                seen.extend_from_slice(&buf[..n]);
+            }
+            seen
+        }
+
+        /// Outcome = how many words the consumer got while the producer was still running.
+        fn single_words_model(reached: &'static AtomicUsize, wrap: bool) {
+            check(reached, 0b111, move || {
+                let ring = Arc::new(SpscRing::<4>::new());
+                if wrap {
+                    advance_to_wrap_point(&ring);
+                }
+                let ((), seen) = race(&ring, push_words, pop_three_times);
+                record(reached, seen.len());
+                assert_eq!(with_remainder(seen, &ring), WORDS);
+            });
+        }
+
+        /// A batch is published with one index store, so the consumer sees none of it or
+        /// all of it. Outcome 0 = none, outcome 1 = all.
+        fn batch_model(reached: &'static AtomicUsize, wrap: bool) {
+            check(reached, 0b11, move || {
+                let ring = Arc::new(SpscRing::<4>::new());
+                if wrap {
+                    advance_to_wrap_point(&ring);
+                }
+                let (sent, seen) = race(&ring, push_batch, pop_two_batches);
+                assert_eq!(sent, BATCH.len(), "an empty ring took only part of a batch");
+                assert!(
+                    seen.is_empty() || seen.len() == BATCH.len(),
+                    "the consumer saw part of a batch: {seen:?}"
+                );
+                record(reached, usize::from(!seen.is_empty()));
+                assert_eq!(with_remainder(seen, &ring), BATCH);
+            });
+        }
+
+        /// The checker itself is checked: for the simplest possible race (one thread stores,
+        /// the other loads) it must produce both outcomes. If this fails, none of the tests
+        /// below mean anything.
+        #[test]
+        fn loom_checker_explores_both_outcomes_of_a_simple_race() {
+            use loom::sync::atomic::{AtomicUsize as LoomAtomicUsize, Ordering as LoomOrdering};
+
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            check(&REACHED, 0b11, || {
+                let cell = Arc::new(LoomAtomicUsize::new(0));
+                let writer = Arc::clone(&cell);
+                let t = thread::spawn(move || writer.store(1, LoomOrdering::Release));
+                record(&REACHED, cell.load(LoomOrdering::Acquire));
+                assert!(t.join().is_ok());
+            });
+        }
+
+        #[test]
+        fn loom_single_words_arrive_once_and_in_order() {
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            single_words_model(&REACHED, false);
+        }
+
+        #[test]
+        fn loom_single_words_arrive_once_and_in_order_across_wraparound() {
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            single_words_model(&REACHED, true);
+        }
+
+        #[test]
+        fn loom_batch_is_seen_whole_or_not_at_all() {
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            batch_model(&REACHED, false);
+        }
+
+        #[test]
+        fn loom_batch_is_seen_whole_or_not_at_all_across_wraparound() {
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            batch_model(&REACHED, true);
+        }
+
+        /// Capacity is one word. The producer offers two and may be refused; whatever it
+        /// reports as accepted must be exactly what the consumer sees, in order.
+        /// Outcome bit 0/1 = second word refused/accepted.
+        #[test]
+        fn loom_full_ring_refuses_and_never_overwrites_unread_words() {
+            fn offer_two(ring: &SpscRing<2>) -> (bool, bool) {
+                (ring.try_push(0xC1).is_ok(), ring.try_push(0xC2).is_ok())
+            }
+            fn pop_once(ring: &SpscRing<2>) -> Vec<u64> {
+                ring.try_pop().into_iter().collect()
+            }
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            check(&REACHED, 0b11, || {
+                let ring = Arc::new(SpscRing::<2>::new());
+                let ((first, second), seen) = race(&ring, offer_two, pop_once);
+                assert!(first, "an empty ring refused a word");
+                record(&REACHED, usize::from(second));
+                let mut expected = Vec::from([0xC1u64]);
+                if second {
+                    expected.push(0xC2);
+                }
+                assert_eq!(with_remainder(seen, &ring), expected);
+            });
+        }
+
+        /// The usual way the ring is driven: retry with a yield until everything has moved.
+        /// See the module comment for why this style alone cannot catch a weakened publish.
+        #[test]
+        fn loom_retry_until_done_delivers_every_word_in_order() {
+            static REACHED: AtomicUsize = AtomicUsize::new(0);
+            check(&REACHED, 0b1, || {
+                let ring = Arc::new(SpscRing::<4>::new());
+                let prod = Arc::clone(&ring);
+                let t = thread::spawn(move || {
+                    for v in 1u64..=3 {
+                        while prod.try_push(v).is_err() {
+                            thread::yield_now();
+                        }
+                    }
+                });
+                let mut got = [0u64; 3];
+                for slot in &mut got {
+                    loop {
+                        if let Some(v) = ring.try_pop() {
+                            *slot = v;
+                            break;
+                        }
                         thread::yield_now();
                     }
                 }
+                assert!(t.join().is_ok());
+                assert_eq!(got, [1, 2, 3]);
+                assert_eq!(ring.try_pop(), None);
+                record(&REACHED, 0);
             });
-            let mut got = [0u64; 3];
-            for slot in &mut got {
-                loop {
-                    if let Some(v) = ring.try_pop() {
-                        *slot = v;
-                        break;
-                    }
-                    thread::yield_now();
-                }
-            }
-            assert!(t.join().is_ok());
-            assert_eq!(got, [1, 2, 3]);
-        });
+        }
     }
 }
 

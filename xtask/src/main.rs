@@ -451,6 +451,7 @@ fn run(args: &[String]) -> Result<(), XtaskError> {
         }
         "host-test" => run_host_tests(&root, mode),
         "miri" => run_miri_tests(&root),
+        "loom" => run_loom_tests(&root),
         "verify" => run_kani_verify(&root),
         "coverage" => run_coverage(&root, &args[1..]),
         "mutants" => run_mutants(&root, &args[1..]),
@@ -469,7 +470,7 @@ fn run(args: &[String]) -> Result<(), XtaskError> {
         "bench" => run_bench(&root, &args[1..]),
         "help" | "-h" | "--help" => {
             eprintln!(
-                "Usage: cargo xtask <config|feature-matrix|rpi5-image|build|run|test|host-test|ssh-test|miri|verify|coverage|mutants|fuzz|chaos|audit-elf|bench|bench-check> [options]\n\
+                "Usage: cargo xtask <config|feature-matrix|rpi5-image|build|run|test|host-test|ssh-test|miri|loom|verify|coverage|mutants|fuzz|chaos|audit-elf|bench|bench-check> [options]\n\
                  Options:\n\
                    --profile <profiles/*.toml>            Load declarative TOML system composition profile\n\
                    --board <rpi5|qemu-virt>               Override target board\n\
@@ -1030,6 +1031,28 @@ fn run_miri_tests(root: &Path) -> Result<(), XtaskError> {
     // Note (`H5`): `newos-key-vault` and `newos-ssh-proto` run multi-minute ML-DSA/ML-KEM
     // lattice ops under Miri's interpreter; run them separately with `cargo +nightly miri test -p ...`.
     run_checked(&mut cmd, "cargo miri test")
+}
+
+/// Model-check the lock-free `SpscRing` with loom: every interleaving of producer and
+/// consumer within the preemption bound, including stale relaxed loads.
+///
+/// Built with `--cfg loom` into its own target directory, so it neither reuses nor disturbs
+/// the normal build.
+fn run_loom_tests(root: &Path) -> Result<(), XtaskError> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .env("RUSTFLAGS", "--cfg loom")
+        .env("CARGO_TARGET_DIR", root.join("target").join("loom"))
+        .args([
+            "test",
+            "--release",
+            "--package",
+            "newos-abi",
+            "--lib",
+            "--",
+            "loom_",
+        ]);
+    run_checked(&mut cmd, "cargo test --cfg loom (SpscRing model check)")
 }
 
 /// Run Kani bounded model checking proofs (`#[cfg(kani)]`) on `abi`, `kernel-core`, and `ssh`.

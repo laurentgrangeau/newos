@@ -12,5 +12,10 @@ sha3 = ["dep:newos-crypto"]
 [dependencies]
 newos-crypto = { workspace = true, default-features = false, features = ["sha3"], optional = true }
 
+# Model checker for the lock-free ring. Only resolved when building with `--cfg loom`
+# (`cargo xtask loom`); it is never part of a kernel, protection-domain or normal host build.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
 [lints]
 workspace = true

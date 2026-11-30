@@ -71,6 +71,16 @@ jobs:
       - name: Run Miri across host-testable OS crates
         run: cargo xtask miri
 
+  loom-model-check:
+    name: Loom Model Check (lock-free SpscRing)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install pinned nightly toolchain
+        run: rustup show
+      - name: Model-check producer/consumer interleavings
+        run: cargo xtask loom
+
   elf-hardening-audit:
     name: AArch64 ELF Binary Hardening Audit (PIE & W^X)
     runs-on: ubuntu-latest
