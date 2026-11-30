@@ -87,7 +87,7 @@ jobs:
           cargo xtask repro-check
 
   mutation-testing:
-    name: Mutation Testing (cargo-mutants)
+    name: Mutation Testing Report (cargo-mutants; surviving mutants do not fail the build)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

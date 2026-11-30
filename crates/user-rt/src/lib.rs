@@ -203,6 +203,8 @@ impl<const N: usize> Drop for BufferedConsole<N> {
 /// (`CapId::BOOTSTRAP_LOG_EP`) using 7-byte register-only fastpath IPC chunks.
 ///
 /// Yields and retries if the endpoint slot is temporarily full (`SysError::WouldBlock`).
+/// It never waits long: a domain must not stall because the console owner is busy. A line
+/// that cannot be delivered is given up; [`IpcLogConsole`] counts those and says so later.
 ///
 /// # Errors
 /// Returns [`SysError`] if `ep` is invalid, lacks `Rights::WRITE`, or remains full after retries.
@@ -240,6 +242,8 @@ pub struct IpcLogConsole<const N: usize = 256> {
     ep: CapId,
     buf: [u8; N],
     pos: usize,
+    /// Flushes that could not be delivered since the last one that was.
+    lost: u32,
 }
 
 impl<const N: usize> fmt::Debug for IpcLogConsole<N> {
@@ -259,16 +263,30 @@ impl<const N: usize> IpcLogConsole<N> {
             ep,
             buf: [0u8; N],
             pos: 0,
+            lost: 0,
         }
     }
 
+    /// Send the buffered text. If the console owner does not take it in time it is given
+    /// up, and the next flush that gets through is preceded by a note saying how many were
+    /// lost, so a gap in the log is visible instead of silent.
     pub fn flush(&mut self) {
-        if self.pos > 0 {
-            if let Ok(s) = core::str::from_utf8(&self.buf[..self.pos]) {
-                let _ = ipc_log_write(self.ep, s);
-            }
-            self.pos = 0;
+        if self.pos == 0 {
+            return;
         }
+        if self.lost > 0 {
+            let mut note = [0u8; newos_abi::log_ipc::LOST_NOTE_BYTES];
+            let text = newos_abi::log_ipc::lost_note(self.lost, &mut note);
+            if ipc_log_write(self.ep, text).is_ok() {
+                self.lost = 0;
+            }
+        }
+        let delivered = core::str::from_utf8(&self.buf[..self.pos])
+            .is_ok_and(|s| ipc_log_write(self.ep, s).is_ok());
+        if !delivered {
+            self.lost = self.lost.saturating_add(1);
+        }
+        self.pos = 0;
     }
 }
 

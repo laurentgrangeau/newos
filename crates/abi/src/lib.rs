@@ -1287,6 +1287,37 @@ pub mod worker_ipc {
 /// - bits `56..64`: chunk byte length (`0..=7`)
 /// - bits `0..56`: little-endian payload bytes `0..len`
 pub mod log_ipc {
+    /// Buffer size for [`lost_note`].
+    pub const LOST_NOTE_BYTES: usize = 48;
+
+    /// Text a domain sends ahead of its next log line after `lost` earlier writes could not
+    /// be delivered, for example `[3 earlier log writes lost]`.
+    #[must_use]
+    pub fn lost_note(lost: u32, buf: &mut [u8; LOST_NOTE_BYTES]) -> &str {
+        const TAIL: &[u8] = b" earlier log writes lost]\n";
+        let mut digits = [0u8; 10];
+        let mut n = lost;
+        let mut count = 0;
+        loop {
+            digits[count] = b'0' + (n % 10).to_le_bytes()[0];
+            count += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let mut len = 0;
+        buf[len] = b'[';
+        len += 1;
+        for d in digits[..count].iter().rev() {
+            buf[len] = *d;
+            len += 1;
+        }
+        buf[len..len + TAIL.len()].copy_from_slice(TAIL);
+        len += TAIL.len();
+        core::str::from_utf8(&buf[..len]).unwrap_or("[log writes lost]\n")
+    }
+
     /// Maximum UTF-8 bytes carried in a single 64-bit fastpath IPC log message.
     pub const MAX_CHUNK_BYTES: usize = 7;
 
@@ -2444,5 +2475,22 @@ mod tests {
         assert_eq!(decode(table, MAX_SLOTS), None, "slot outside the table");
         assert_eq!(encode(MAX_SLOTS, DomainRoleId::Ssh), 0);
         assert!(u64::from(table) << super::sys_info_roles::SHIFT >> 40 == u64::from(table));
+    }
+
+    #[test]
+    fn the_lost_log_note_names_the_count() {
+        let mut buf = [0u8; log_ipc::LOST_NOTE_BYTES];
+        assert_eq!(
+            log_ipc::lost_note(1, &mut buf),
+            "[1 earlier log writes lost]\n"
+        );
+        assert_eq!(
+            log_ipc::lost_note(42, &mut buf),
+            "[42 earlier log writes lost]\n"
+        );
+        assert_eq!(
+            log_ipc::lost_note(u32::MAX, &mut buf),
+            "[4294967295 earlier log writes lost]\n"
+        );
     }
 }

@@ -685,6 +685,19 @@ impl BuildProfile {
                 self.arch
             )));
         }
+        // The CPU name is pasted into the compiler flags (`-C target-cpu=<cpu>`), so anything
+        // but a plain name could smuggle in further flags.
+        let cpu_is_plain_name = !self.cpu.is_empty()
+            && self.cpu.len() <= 32
+            && self.cpu.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'+')
+            });
+        if !cpu_is_plain_name {
+            return Err(XtaskError::ProfileValidation(format!(
+                "Profile error: `[target].cpu = \"{}\"` is not a CPU name (lowercase letters, digits, `-`, `.`, `+`)",
+                self.cpu
+            )));
+        }
         for alg in &self.crypto_algorithms {
             if !matches!(
                 alg.as_str(),
@@ -1136,6 +1149,29 @@ mod tests {
             .filter(|f| f.starts_with("mmio-"))
             .collect();
         assert_eq!(windows, vec!["mmio-wdt"], "only the watchdog is driven");
+    }
+
+    #[test]
+    fn a_cpu_value_that_is_not_a_plain_name_is_refused() {
+        let mut p = BuildProfile::default_full(TargetBoard::QemuVirt);
+        for good in ["cortex-a76", "cortex-a72", "neoverse-n1", "generic"] {
+            p.cpu = good.into();
+            assert!(p.validate().is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "cortex-a76 -C link-arg=-Tevil.ld",
+            "cortex-a76\t-Zunstable",
+            "Cortex-A76",
+            "native;rm",
+            "a-very-long-name-that-is-not-a-cpu-at-all",
+        ] {
+            p.cpu = bad.into();
+            assert!(
+                matches!(p.validate(), Err(XtaskError::ProfileValidation(_))),
+                "accepted {bad:?}"
+            );
+        }
     }
 
     #[test]
