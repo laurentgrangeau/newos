@@ -1504,6 +1504,105 @@ fn run_phase2f_phys_addr_selftest(out: &mut BufferedConsole<1024>) {
     out.flush();
 }
 
+fn run_phase2g_stale_thread_cap_selftest(
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    // Phase 2g Stale Thread Capability Self-Test: a `Thread` capability names one domain
+    // instance. After that domain is destroyed and a new one takes its slot, an old copy of
+    // the capability must not control the newcomer.
+    let Ok(stale) = newos_user_rt::cap_copy(CapId::BOOTSTRAP_WORKER_THREAD, None) else {
+        selftest_fail(out, "Phase 2g could not copy the worker Thread capability");
+    };
+    if newos_user_rt::set_priority(stale, 100).is_err() {
+        selftest_fail(out, "Phase 2g copy does not control the live worker");
+    }
+    if destroy_domain_retry(CapId::BOOTSTRAP_WORKER_THREAD).is_err() {
+        selftest_fail(out, "Phase 2g DomainDestroy(Worker)");
+    }
+    if newos_user_rt::domain_respawn(newos_abi::DomainRoleId::Worker).is_err() {
+        selftest_fail(out, "Phase 2g DomainRespawn(Worker)");
+    }
+    drain_worker_boot_log(log_rx, out);
+    if newos_user_rt::set_priority(stale, 1).is_ok() {
+        selftest_fail(
+            out,
+            "Phase 2g stale Thread capability changed the new worker's priority",
+        );
+    }
+    if newos_user_rt::domain_destroy(stale).is_ok() {
+        selftest_fail(
+            out,
+            "Phase 2g stale Thread capability destroyed the new worker",
+        );
+    }
+    const PROBE: u64 = 0xBEEF_2600;
+    if newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, PROBE) != Ok((0x5E14, PROBE + 1)) {
+        selftest_fail(
+            out,
+            "Phase 2g new worker does not answer after stale-capability use",
+        );
+    }
+    let _ = newos_user_rt::cap_delete(stale);
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2g stale Thread capability cannot control a respawned domain: OK"
+    );
+    out.flush();
+}
+
+fn run_phase2h_pinned_frame_selftest(out: &mut BufferedConsole<1024>) {
+    // Phase 2h Pinned Frame Self-Test: a frame whose address was given to a device must not
+    // go back to the free pool when its capability is deleted, or the device would keep
+    // writing into memory that now belongs to something else.
+    let remaining = |out: &mut BufferedConsole<1024>| match newos_user_rt::mem_stats() {
+        Ok((frames, _)) => frames,
+        Err(_) => selftest_fail(out, "Phase 2h MemStats"),
+    };
+    let retype = |out: &mut BufferedConsole<1024>| match newos_user_rt::untyped_retype(
+        CapId::BOOTSTRAP_UNTYPED,
+        newos_abi::ObjectType::Frame,
+        None,
+    ) {
+        Ok(cap) => cap,
+        Err(_) => selftest_fail(out, "Phase 2h UntypedRetype(Frame)"),
+    };
+
+    // Control: an unpinned frame comes back when its only capability is deleted.
+    let before = remaining(out);
+    let plain = retype(out);
+    if remaining(out) != before - 1 {
+        selftest_fail(
+            out,
+            "Phase 2h retyping a frame did not take one from the pool",
+        );
+    }
+    if newos_user_rt::cap_delete(plain).is_err() || remaining(out) != before {
+        selftest_fail(out, "Phase 2h an unpinned frame was not returned on delete");
+    }
+
+    // A pinned frame does not. It stays out of the pool for good: with its capability gone
+    // nothing can unpin it, which is the price of the test (one 4 KiB frame).
+    let pinned = retype(out);
+    if newos_user_rt::dma_map(CapId::BOOTSTRAP_IOSPACE, pinned, 0, 0).is_err() {
+        selftest_fail(out, "Phase 2h DmaMap of a retyped frame");
+    }
+    if newos_user_rt::cap_delete(pinned).is_err() {
+        selftest_fail(out, "Phase 2h CapDelete of a pinned frame");
+    }
+    if remaining(out) != before - 1 {
+        selftest_fail(
+            out,
+            "Phase 2h a frame pinned for DMA was returned to the free pool",
+        );
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2h frame pinned for DMA is not reclaimed on delete: OK"
+    );
+    out.flush();
+}
+
 fn run_phase2b_server_chaos_selftest(out: &mut BufferedConsole<1024>) {
     // Phase 2b All-Server Chaos Respawn & Zero-Leak Verification:
     // Destroy and respawn every isolated permanent server (Shell, Net, Key, Ssh) via its
@@ -1709,6 +1808,8 @@ pub fn main() -> ! {
     run_phase2d_reply_right_selftest(&mut log_rx, &mut out);
     run_phase2e_panic_respawn_selftest(&mut log_rx, &mut out);
     run_phase2f_phys_addr_selftest(&mut out);
+    run_phase2g_stale_thread_cap_selftest(&mut log_rx, &mut out);
+    run_phase2h_pinned_frame_selftest(&mut out);
     run_phase2b_server_chaos_selftest(&mut out);
     run_phase3a_aarch64_bench(&mut out);
 
