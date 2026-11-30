@@ -19,9 +19,10 @@ const ROOT_CSPACE_SLOTS: usize = 64;
 /// Maximum number of isolated protection-domain capability spaces (`PD 0..MAX_IPC_DOMAINS`).
 pub const MAX_IPC_DOMAINS: usize = 8;
 
-/// Object id carried by `Thread` and `CNode` capabilities whose protection domain has been
-/// torn down. It is out of range for every lookup, so such a capability confers nothing, and
-/// it can never start designating whichever domain is later spawned into the reused slot.
+/// Object id carried by `Thread` and `CNode` capabilities whose domain has been torn down.
+///
+/// It is out of range for every lookup, so such a capability confers nothing, and it can
+/// never start designating whichever domain is later spawned into the reused slot.
 pub const RETIRED_DOMAIN_ID: u32 = u32::MAX;
 const _: () = assert!(RETIRED_DOMAIN_ID as usize >= MAX_IPC_DOMAINS);
 

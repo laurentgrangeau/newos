@@ -376,6 +376,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One table of reference cases.
     fn poly1305_matches_reference_on_boundary_and_reduction_cases() {
         // (description, one-time key, message, expected tag)
         let cases: &[(&str, &str, &str, &str)] = &[
@@ -582,7 +583,7 @@ mod tests {
         );
 
         let cipher = OpenSshChaCha20Poly1305::new(&key);
-        let seq = 0x0102030405060708_u64;
+        let seq = 0x0102_0304_0506_0708_u64;
         let tag = cipher.seal_in_place(seq, &mut packet);
         assert_eq!(packet, expected);
         assert_eq!(tag, expected_tag);

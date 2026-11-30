@@ -415,7 +415,7 @@ impl<const N: usize> StagedBytes<N> {
     }
 
     /// Discard everything staged (the pipe was reset).
-    pub fn clear(&mut self) {
+    pub const fn clear(&mut self) {
         self.start = 0;
         self.end = 0;
     }
@@ -426,13 +426,11 @@ impl<const N: usize> StagedBytes<N> {
         if self.is_empty() {
             return true;
         }
-        match ring.try_push_bytes(self.pending()) {
-            Ok(n) => {
-                self.consume(n);
-                self.is_empty()
-            }
-            Err(_) => false,
-        }
+        let Ok(n) = ring.try_push_bytes(self.pending()) else {
+            return false;
+        };
+        self.consume(n);
+        self.is_empty()
     }
 }
 

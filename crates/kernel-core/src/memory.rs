@@ -922,7 +922,7 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
             .find(|&i| self.dma_pinned[i] == phys && self.dma_pin_owner[i] == owner)
     }
 
-    fn remove_dma_pin_at(&mut self, index: usize) {
+    const fn remove_dma_pin_at(&mut self, index: usize) {
         self.dma_pinned_len -= 1;
         self.dma_pinned[index] = self.dma_pinned[self.dma_pinned_len];
         self.dma_pin_owner[index] = self.dma_pin_owner[self.dma_pinned_len];
@@ -952,13 +952,11 @@ impl<const MAX_MAPPINGS: usize> FrameMappingTracker<MAX_MAPPINGS> {
     /// held by other owners are untouched.
     #[inline]
     pub fn unpin_dma(&mut self, phys: PhysAddr, owner: u8) -> bool {
-        match self.dma_pin_index(phys, owner) {
-            Some(index) => {
-                self.remove_dma_pin_at(index);
-                true
-            }
-            None => false,
-        }
+        let Some(index) = self.dma_pin_index(phys, owner) else {
+            return false;
+        };
+        self.remove_dma_pin_at(index);
+        true
     }
 
     /// Drop one pin held by `owner`, returning the frame and whether another owner still pins

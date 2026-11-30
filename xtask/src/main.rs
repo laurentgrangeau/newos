@@ -1385,18 +1385,22 @@ fn compare_repro_builds(a: &[u8], b: &[u8]) -> Result<(), XtaskError> {
         return Ok(());
     }
     let first = a.iter().zip(b).position(|(x, y)| x != y);
-    Err(XtaskError::Verification(match first {
-        Some(off) => format!(
-            "repro-check FAILED: two clean builds of newos-kernel differ (sizes {} and {}, first difference at byte {off:#x})",
-            a.len(),
-            b.len()
-        ),
-        None => format!(
-            "repro-check FAILED: two clean builds of newos-kernel differ in size ({} and {} bytes)",
-            a.len(),
-            b.len()
-        ),
-    }))
+    Err(XtaskError::Verification(first.map_or_else(
+        || {
+            format!(
+                "repro-check FAILED: two clean builds of newos-kernel differ in size ({} and {} bytes)",
+                a.len(),
+                b.len()
+            )
+        },
+        |off| {
+            format!(
+                "repro-check FAILED: two clean builds of newos-kernel differ (sizes {} and {}, first difference at byte {off:#x})",
+                a.len(),
+                b.len()
+            )
+        },
+    )))
 }
 
 /// Nightly endurance soak: run `N` consecutive 4-core QEMU boot + chaos cycles.
@@ -1978,5 +1982,94 @@ mod tests {
             assert!(tmp.exists());
         }
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn workspace_and_ci_enforce_clippy_pedantic_and_nursery() {
+        let root = workspace_root().expect("workspace root");
+
+        // 1. Root Cargo.toml enables all, pedantic, and nursery under [workspace.lints.clippy].
+        let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+        let clippy_section = root_manifest
+            .split("[workspace.lints.clippy]")
+            .nth(1)
+            .expect("missing [workspace.lints.clippy]");
+        assert!(
+            clippy_section.contains("pedantic ="),
+            "root Cargo.toml must enable clippy::pedantic"
+        );
+        assert!(
+            clippy_section.contains("nursery ="),
+            "root Cargo.toml must enable clippy::nursery"
+        );
+
+        // 2. Non-inheriting audited TCB & fuzz manifests mirror pedantic and nursery.
+        for rel in [
+            "crates/hal/Cargo.toml",
+            "crates/user-rt/Cargo.toml",
+            "fuzz/Cargo.toml",
+        ] {
+            let content = fs::read_to_string(root.join(rel)).expect("read manifest");
+            let section = content
+                .split("[lints.clippy]")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{rel} missing [lints.clippy]"));
+            assert!(
+                section.contains("pedantic ="),
+                "{rel} must enable clippy::pedantic"
+            );
+            assert!(
+                section.contains("nursery ="),
+                "{rel} must enable clippy::nursery"
+            );
+        }
+
+        // 3. Every other crate in crates/ and experimental/, xtask, and tests inherits
+        //    workspace lints.
+        let mut checked_members = 0usize;
+        for tree in ["crates", "experimental"] {
+            for entry in fs::read_dir(root.join(tree)).expect("read crate tree") {
+                let path = entry.expect("dir entry").path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if tree == "crates" && matches!(name, "hal" | "user-rt") {
+                    continue;
+                }
+                let manifest = fs::read_to_string(path.join("Cargo.toml"))
+                    .unwrap_or_else(|_| panic!("missing Cargo.toml in {}", path.display()));
+                assert!(
+                    manifest.contains("[lints]\nworkspace = true"),
+                    "{tree}/{name}/Cargo.toml must inherit `[lints] workspace = true`"
+                );
+                checked_members += 1;
+            }
+        }
+        assert!(checked_members >= 20, "expected >= 20 inheriting crates");
+        for rel in ["xtask/Cargo.toml", "tests/Cargo.toml"] {
+            let manifest = fs::read_to_string(root.join(rel)).expect("read manifest");
+            assert!(
+                manifest.contains("[lints]\nworkspace = true"),
+                "{rel} must inherit `[lints] workspace = true`"
+            );
+        }
+
+        // 4. CI workflow enforces pedantic + nursery + -D warnings on every Clippy
+        //    invocation (host, EL1, EL1 with optional device features, EL0).
+        let ci_yml =
+            fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+        let clippy_gate_count = ci_yml
+            .matches("-W clippy::pedantic -W clippy::nursery -D warnings")
+            .count();
+        let clippy_invocations = ci_yml.matches("cargo clippy ").count();
+        assert!(
+            clippy_invocations >= 4,
+            "expected at least 4 CI clippy invocations"
+        );
+        assert_eq!(
+            clippy_gate_count, clippy_invocations,
+            "every CI clippy invocation must enforce pedantic + nursery + -D warnings"
+        );
     }
 }

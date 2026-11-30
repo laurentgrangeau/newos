@@ -212,9 +212,10 @@ fn run_client(
 }
 
 fn read_serial(path: &Path) -> String {
-    fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
+    fs::read(path).map_or_else(
+        |_| String::new(),
+        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 /// Wait for the guest to print its host-key fingerprint, which `key-pd` does last of the
@@ -344,6 +345,7 @@ fn silent_client_lifetime(port: u16) -> Result<Duration, XtaskError> {
 }
 
 /// Boot the guest with `qemu` and run the login scenarios against `port`.
+#[allow(clippy::too_many_lines)] // One scenario after another against a single guest.
 pub fn run(
     client: &Path,
     mut qemu: Command,
@@ -427,8 +429,9 @@ pub fn run(
         missing = LISTED_DOMAINS
             .iter()
             .find(|name| !listing.stdout.contains(**name))
-            .map(|name| format!("`{name}` is not listed: {}", listing.stdout.trim()))
-            .unwrap_or_default();
+            .map_or_else(String::new, |name| {
+                format!("`{name}` is not listed: {}", listing.stdout.trim())
+            });
         if missing.is_empty() {
             break;
         }

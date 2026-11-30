@@ -1141,8 +1141,8 @@ mod tests {
         let p = BuildProfile::from_file(&root.join("profiles/rpi5-full.toml"))
             .expect("rpi5-full profile parses");
         // The profile lists every driver, including the ones no protection domain links.
-        assert!(!p.gpio_drivers.is_empty());
-        assert!(!p.usb_drivers.is_empty());
+        assert_ne!(p.gpio_drivers, Vec::<String>::new());
+        assert_ne!(p.usb_drivers, Vec::<String>::new());
         let windows: Vec<String> = p
             .kernel_features()
             .into_iter()

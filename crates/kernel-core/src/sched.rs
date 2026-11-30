@@ -659,9 +659,11 @@ impl<const MAX_THREADS: usize> Scheduler<MAX_THREADS> {
     }
 }
 
-/// **Not used by the kernel.** The running kernel keeps one global run queue
-/// ([`Scheduler`]) for all CPUs; this per-CPU model, with its work stealing, is exercised
-/// only by host tests. Its tests and benchmarks say nothing about how the kernel schedules.
+/// **Not used by the kernel.**
+///
+/// The running kernel keeps one global run queue ([`Scheduler`]) for all CPUs; this per-CPU
+/// model, with its work stealing, is exercised only by host tests. Its tests and benchmarks
+/// say nothing about how the kernel schedules.
 ///
 /// Multi-core SMP scheduler managing per-CPU runqueues with least-loaded placement and work-stealing.
 #[cfg(feature = "smp")]
@@ -790,11 +792,7 @@ impl<const MAX_CPUS: usize, const MAX_THREADS_PER_CPU: usize>
     /// Account a timer tick on `cpu_id`; returns `true` if `cpu_id` should preempt immediately.
     #[inline]
     pub fn on_timer_tick(&mut self, cpu_id: usize) -> bool {
-        if cpu_id < self.online_cpus {
-            self.per_cpu[cpu_id].on_timer_tick()
-        } else {
-            false
-        }
+        cpu_id < self.online_cpus && self.per_cpu[cpu_id].on_timer_tick()
     }
 }
 

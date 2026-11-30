@@ -492,6 +492,7 @@ fn spawn_isolated_domain<P: HalPlatform>(
 /// - [`SysError::SlotOccupied`] if the stack guard page is already mapped.
 /// - [`SysError::OutOfMemory`] if `untyped` cannot supply frames or page tables.
 #[cfg(feature = "userspace")]
+#[allow(clippy::too_many_lines)] // Map, copy, relocate and protect, in that order.
 pub fn load_elf64_into_vspace<V: VSpaceMapper>(
     vspace: &mut V,
     elf_bytes: &[u8],

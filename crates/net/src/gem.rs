@@ -314,9 +314,11 @@ pub struct LinkMode {
     pub full_duplex: bool,
 }
 
-/// Resolve the result of autonegotiation from the standard MII registers: advertisement
-/// (4), link partner ability (5), 1000BASE-T control (9) and 1000BASE-T status (10). The
-/// best mode both ends offer wins, as in IEEE 802.3 clause 28.
+/// Resolve the result of autonegotiation from the standard MII registers.
+///
+/// The registers are advertisement (4), link partner ability (5), 1000BASE-T control (9)
+/// and 1000BASE-T status (10). The best mode both ends offer wins, as in IEEE 802.3
+/// clause 28.
 #[must_use]
 pub const fn resolve_link_mode(adv: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> LinkMode {
     const ADVERTISE_1000_FULL: u16 = 1 << 9;
@@ -372,7 +374,7 @@ impl<T: MmioDmaTransport> core::fmt::Debug for GemNetDevice<'_, T> {
     }
 }
 
-impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
+impl<T: MmioDmaTransport> GemNetDevice<'_, T> {
     /// Initialize Cadence GEM with non-coherent DMA descriptor rings (explicit cache maintenance).
     ///
     /// The controller writes into `dma` for as long as it runs, so the memory must be
@@ -410,6 +412,7 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
         Self::init_inner(transport, info, dma, rings, RingCoherency::Coherent)
     }
 
+    #[allow(clippy::too_many_lines)] // The controller bring-up sequence, in datasheet order.
     fn init_inner(
         transport: T,
         info: GemInfo,
@@ -1234,6 +1237,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // Fault injection at each register access in turn.
     fn gem_init_coherent_and_mmio_error_propagation() {
         struct CountingTransport {
             fail_mmio: bool,

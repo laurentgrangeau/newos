@@ -1600,6 +1600,7 @@ impl SshClient {
         Ok(written)
     }
 
+    #[allow(clippy::too_many_lines)] // One dispatcher for every server message type.
     fn handle_server_msg(
         &mut self,
         payload: &[u8],
@@ -2133,6 +2134,7 @@ mod tests {
         on_large_stack(shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust_body);
     }
 
+    #[allow(clippy::large_stack_arrays)] // Runs on a 32 MiB stack (`on_large_stack`).
     fn shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust_body() {
         const TOTAL: usize = 200_000;
         let (mut server, mut vault, mut client) = open_shell_pair();
@@ -2208,6 +2210,7 @@ mod tests {
         on_large_stack(shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust_body);
     }
 
+    #[allow(clippy::large_stack_arrays)] // Runs on a 32 MiB stack (`on_large_stack`).
     fn shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust_body() {
         const TOTAL: usize = 200_000;
         let (mut server, mut vault, mut client) = open_shell_pair();
@@ -2337,6 +2340,7 @@ mod tests {
         on_large_stack(shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body);
     }
 
+    #[allow(clippy::large_stack_arrays)] // Runs on a 32 MiB stack (`on_large_stack`).
     fn shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body() {
         let (mut server, _vault, mut client) = open_shell_pair();
         // More shell output than the transmit buffer can hold at once.

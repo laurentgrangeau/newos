@@ -719,9 +719,11 @@ pub fn mmio_write32(mmio_cap: CapId, byte_offset: u64, val: u32) -> Result<(), S
     .map(|_| ())
 }
 
-/// Translate an EL0 reference's virtual address in `vspace_cap` to its physical address for
-/// DMA ring programming. Needs `Rights::READ` on the `VSpace` capability and `Rights::WRITE`
-/// on `iospace_cap`; the kernel pins the page for the caller before returning its address.
+/// Translate an EL0 reference's virtual address in `vspace_cap` to its physical address.
+///
+/// Used for DMA ring programming. Needs `Rights::READ` on the `VSpace` capability and
+/// `Rights::WRITE` on `iospace_cap`; the kernel pins the page for the caller before
+/// returning its address.
 ///
 /// # Errors
 /// Returns [`SysError`] if a capability is missing or lacks rights, `value` is not mapped in

@@ -1209,6 +1209,7 @@ fn run_phase2_worker_chaos_selftest(
     log_rx: &mut IpcLogAssembler<256>,
     out: &mut BufferedConsole<1024>,
 ) {
+    const MAX_CYCLES: usize = 6;
     // Phase 2 Chaos Respawn & Zero-Leak Reclamation self-test:
     // First confirm no child protection domain faulted unexpectedly during boot (e.g., stack overflow).
     let pre_phase2_faults = newos_user_rt::notify_poll(CapId::BOOTSTRAP_FAULT_NOTIF).unwrap_or(0)
@@ -1229,7 +1230,6 @@ fn run_phase2_worker_chaos_selftest(
     // never gives two equal readings in a row; a neighbour's one-off allocation stops
     // disturbing the readings once it has happened. The test repeats until two consecutive
     // cycles agree and fails if none do within `MAX_CYCLES`.
-    const MAX_CYCLES: usize = 6;
     let mut readings = [0u64; MAX_CYCLES];
     let mut taken = 0usize;
     let mut stable = false;
@@ -1435,6 +1435,7 @@ fn run_phase2e_panic_respawn_selftest(
     log_rx: &mut IpcLogAssembler<256>,
     out: &mut BufferedConsole<1024>,
 ) {
+    const PROBE: u64 = 0xBEEF_2E00;
     // Phase 2e Panic Reporting Self-Test: a Rust panic in a protection domain must reach the
     // supervisor as a fault (with a fault record), not disappear as a silent exit, because
     // the fault notification is the only thing that triggers a respawn.
@@ -1477,7 +1478,6 @@ fn run_phase2e_panic_respawn_selftest(
         selftest_fail(out, "Phase 2e DomainRespawn(Worker)");
     }
     drain_worker_boot_log(log_rx, out);
-    const PROBE: u64 = 0xBEEF_2E00;
     if newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, PROBE) != Ok((0x5E14, PROBE + 1)) {
         selftest_fail(out, "Phase 2e respawned worker IPC check");
     }
@@ -1520,6 +1520,7 @@ fn run_phase2g_stale_thread_cap_selftest(
     log_rx: &mut IpcLogAssembler<256>,
     out: &mut BufferedConsole<1024>,
 ) {
+    const PROBE: u64 = 0xBEEF_2600;
     // Phase 2g Stale Thread Capability Self-Test: a `Thread` capability names one domain
     // instance. After that domain is destroyed and a new one takes its slot, an old copy of
     // the capability must not control the newcomer.
@@ -1548,7 +1549,6 @@ fn run_phase2g_stale_thread_cap_selftest(
             "Phase 2g stale Thread capability destroyed the new worker",
         );
     }
-    const PROBE: u64 = 0xBEEF_2600;
     if newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, PROBE) != Ok((0x5E14, PROBE + 1)) {
         selftest_fail(
             out,
@@ -1571,13 +1571,9 @@ fn run_phase2h_pinned_frame_selftest(out: &mut BufferedConsole<1024>) {
         Ok((frames, _)) => frames,
         Err(_) => selftest_fail(out, "Phase 2h MemStats"),
     };
-    let retype = |out: &mut BufferedConsole<1024>| match newos_user_rt::untyped_retype(
-        CapId::BOOTSTRAP_UNTYPED,
-        newos_abi::ObjectType::Frame,
-        None,
-    ) {
-        Ok(cap) => cap,
-        Err(_) => selftest_fail(out, "Phase 2h UntypedRetype(Frame)"),
+    let retype = |out: &mut BufferedConsole<1024>| {
+        newos_user_rt::untyped_retype(CapId::BOOTSTRAP_UNTYPED, newos_abi::ObjectType::Frame, None)
+            .unwrap_or_else(|_| selftest_fail(out, "Phase 2h UntypedRetype(Frame)"))
     };
 
     // Control: an unpinned frame comes back when its only capability is deleted.

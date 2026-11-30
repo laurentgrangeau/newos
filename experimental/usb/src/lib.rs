@@ -513,6 +513,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // Several fault cases share one mock controller.
     fn xhci_rejects_bad_cap_len_timeouts_oob_port_and_wraps_cmd_ring() {
         struct FaultXhci {
             cap0: u32,

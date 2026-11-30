@@ -507,6 +507,7 @@ impl<E: EntropySource> KeyVaultServer<E> {
     ///
     /// Returns `(reply_word, optional_auth_gate_signal)` where `optional_auth_gate_signal`
     /// is sent to `newos-supervisor-pd` over `CapId::BOOTSTRAP_AUTH_GATE_EP`.
+    #[allow(clippy::too_many_lines)] // One dispatcher for the whole request protocol.
     pub fn handle_ipc_word(&mut self, badge: u64, req: u64, now_ms: i64) -> (u64, Option<u64>) {
         // Strictly reject any caller other than `newos-ssh-pd` (PD 4).
         if badge != key_ipc::BADGE_SSH {
@@ -850,6 +851,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One scripted session against the server.
     fn key_vault_server_enforces_ssh_pd_badge_and_emits_auth_gate() {
         let (client_signing_key, client_pk) = make_client_keypair(0x99);
         let allowed_static: &'static [[u8; key_ipc::MLDSA87_PK_BYTES]] =

@@ -319,7 +319,7 @@ impl<T: MmioDmaTransport> core::fmt::Debug for VirtioNetDevice<'_, T> {
     }
 }
 
-impl<'a, T: MmioDmaTransport> VirtioNetDevice<'a, T> {
+impl<T: MmioDmaTransport> VirtioNetDevice<'_, T> {
     /// Initialize a modern `VirtIO`-MMIO v2 network device at `slot` and arm RX/TX virtqueues.
     ///
     /// The device writes into `dma` for as long as it runs, so the memory must be `'static`:
@@ -331,6 +331,7 @@ impl<'a, T: MmioDmaTransport> VirtioNetDevice<'a, T> {
     /// Returns [`NetError::MmioFailed`], [`NetError::DmaTranslateFailed`],
     /// [`NetError::UnsupportedVirtioVersion`], [`NetError::VirtioFeaturesRejected`], or
     /// [`NetError::VirtqueueTooSmall`] if initialization fails.
+    #[allow(clippy::too_many_lines)] // The device initialisation sequence, in specification order.
     pub fn init(transport: T, slot: u8, dma: &'static VirtioNetDma) -> Result<Self, NetError> {
         let base = u64::from(slot) * 0x200;
 

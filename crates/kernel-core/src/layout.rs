@@ -32,7 +32,7 @@ pub const RNG_MMIO_VIRT: u64 = mmio_slot(0x05);
 pub const WDT_MMIO_VIRT: u64 = mmio_slot(0x06);
 /// RP1 GPIO banks.
 pub const RP1_GPIO_VIRT: u64 = mmio_slot(0x07);
-/// VideoCore property mailbox.
+/// `VideoCore` property mailbox.
 pub const MBOX_VIRT: u64 = mmio_slot(0x08);
 /// Thermal sensor.
 pub const THERMAL_VIRT: u64 = mmio_slot(0x09);
@@ -46,13 +46,13 @@ pub const SDHCI_VIRT: u64 = mmio_slot(0x0c);
 pub const XHCI0_VIRT: u64 = mmio_slot(0x0d);
 /// Second RP1 xHCI controller.
 pub const XHCI1_VIRT: u64 = mmio_slot(0x0e);
-/// VideoCore VII V3D registers.
+/// `VideoCore` VII V3D registers.
 pub const V3D_VIRT: u64 = mmio_slot(0x11);
 /// Linear framebuffer.
 pub const FRAMEBUFFER_VIRT: u64 = mmio_slot(0x12);
 
 /// Base of the per-CPU kernel stack region. Bits 63..46 set and nothing else, which is a valid
-/// AArch64 logical immediate.
+/// `AArch64` logical immediate.
 pub const KERNEL_STACK_BASE: u64 = 0xffff_c000_0000_0000;
 /// Number of per-CPU kernel stack slots.
 pub const MAX_KERNEL_STACKS: usize = 8;

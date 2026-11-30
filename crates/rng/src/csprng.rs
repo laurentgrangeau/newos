@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn the_generator_reseeds_after_a_fixed_number_of_requests() {
-        let mut rng = ConditionedCsprng::new(ReplayingEntropy::new(0xC0FFEE), b"requests")
+        let mut rng = ConditionedCsprng::new(ReplayingEntropy::new(0x00C0_FFEE), b"requests")
             .expect("seed csprng");
         assert_eq!(rng.source.calls, 2, "two blocks at start-up");
         let mut byte = [0u8; 1];

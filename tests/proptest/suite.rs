@@ -368,16 +368,15 @@ proptest! {
                     let got = ipc.ipc_recv_resolved(ep);
                     match endpoints.get_mut(ep as usize) {
                         None => prop_assert_eq!(got, Err(SysError::InvalidArgument)),
-                        Some(slot) => match slot.take() {
-                            Some(expected) => {
+                        Some(slot) => {
+                            if let Some(expected) = slot.take() {
                                 recvs += 1;
                                 prop_assert_eq!(got, Ok(expected));
-                            }
-                            None => {
+                            } else {
                                 would_blocks += 1;
                                 prop_assert_eq!(got, Err(SysError::WouldBlock));
                             }
-                        },
+                        }
                     }
                 }
                 IpcOp::ClearCallsFrom { sender } => {
@@ -432,9 +431,10 @@ proptest! {
         // Nothing was lost, duplicated or invented: what the model holds is what comes out.
         for (ep, slot) in endpoints.iter().enumerate() {
             let got = ipc.ipc_recv_resolved(index_u32(ep));
-            match slot {
-                Some(expected) => prop_assert_eq!(got, Ok(*expected)),
-                None => prop_assert_eq!(got, Err(SysError::WouldBlock)),
+            if let Some(expected) = slot {
+                prop_assert_eq!(got, Ok(*expected));
+            } else {
+                prop_assert_eq!(got, Err(SysError::WouldBlock));
             }
         }
         for (notif, word) in notifications.iter().enumerate() {

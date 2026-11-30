@@ -176,7 +176,7 @@ pub struct VirtioRngDevice<'a, T: RngTransport> {
     last_used_idx: u16,
 }
 
-impl<'a, T: RngTransport> VirtioRngDevice<'a, T> {
+impl<T: RngTransport> VirtioRngDevice<'_, T> {
     /// Initialize a scoped `VirtIO`-RNG v2 MMIO device (capability already scoped to the single slot).
     ///
     /// The device writes into `dma` for as long as it runs, so the memory must be `'static`.

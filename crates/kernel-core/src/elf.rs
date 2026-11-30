@@ -327,6 +327,7 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ParsedElf64, SysError> {
 /// - [`SysError::InvalidArgument`] if the header, program headers, segment bounds, W^X flags, or `DT_RELA` table are malformed.
 /// - [`SysError::Unsupported`] if the image is not 64-bit little-endian `AArch64` `ET_EXEC`/`ET_DYN`.
 /// - [`SysError::OutOfMemory`] if the image exceeds [`MAX_LOAD_SEGMENTS`].
+#[allow(clippy::too_many_lines)] // One pass over the header and program headers.
 pub fn parse_elf64_with_base(bytes: &[u8], pie_base: u64) -> Result<ParsedElf64, SysError> {
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
         return Err(SysError::InvalidArgument);
