@@ -65,3 +65,18 @@ doc = false
 name = "fuzz_gpt_profile"
 path = "fuzz_targets/fuzz_gpt_profile.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_ssh_server"
+path = "fuzz_targets/fuzz_ssh_server.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_caos_snapshot"
+path = "fuzz_targets/fuzz_caos_snapshot.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ipc_words"
+path = "fuzz_targets/fuzz_ipc_words.rs"
+doc = false
