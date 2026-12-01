@@ -79,9 +79,11 @@ fn decode_hex_key(line: &str) -> Result<Option<[u8; MLDSA87_PK_BYTES]>, BuildErr
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
-    // Accept optional `"ssh-mldsa87 "` prefix followed by 5184 hex chars (and optional comment).
+    // Accept an optional key-type prefix (the current name, or the one used before the
+    // rename) followed by 5184 hex chars and an optional comment.
     let Some(hex_token) = trimmed
-        .strip_prefix("ssh-mldsa87 ")
+        .strip_prefix("mldsa87@newos ")
+        .or_else(|| trimmed.strip_prefix("ssh-mldsa87 "))
         .unwrap_or(trimmed)
         .split_whitespace()
         .next()
@@ -200,6 +202,10 @@ fn run() -> Result<(), BuildError> {
             });
         }
         let bytes = hex_seed.as_bytes();
+        println!(
+            "cargo:warning=newos-key-pd: a build-time host-key seed is being compiled into the image; \
+             anyone who can read the image or the build directory can impersonate this host"
+        );
         generated.push_str("pub const HOST_KEY_SEED: Option<[u8; 32]> = Some([\n    ");
         for i in 0..HOST_KEY_SEED_BYTES {
             let hi = parse_hex_nibble(bytes[i * 2], "NEWOS_HOST_KEY_SEED", i * 2)?;

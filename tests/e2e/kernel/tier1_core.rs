@@ -14,7 +14,8 @@ use newos_kernel_core::memory::{
 };
 use newos_kernel_core::sched::{Scheduler, ThreadId};
 
-use crate::test_helpers::{PhdrSpec, build_elf64, host_elf_machine};
+use crate::test_helpers::{MockVSpaceMapper, PhdrSpec, build_elf64, host_elf_machine};
+use newos_kernel_core::memory::VSpaceMapper;
 
 // ============================================================================
 // 1. ABI Primitives (5 tests)
@@ -65,7 +66,7 @@ fn tier1_abi_rights_union_attenuate_contains() {
 }
 
 #[test]
-fn tier1_abi_syscall_number_roundtrip_all_14() {
+fn tier1_abi_syscall_numbers_are_pinned_and_contiguous() {
     let expected = [
         (1, SyscallNumber::DebugWrite),
         (2, SyscallNumber::Yield),
@@ -86,10 +87,27 @@ fn tier1_abi_syscall_number_roundtrip_all_14() {
         assert_eq!(variant as u64, raw);
         assert_eq!(SyscallNumber::from_u64(raw), Some(variant));
     }
+    // The table above pins the oldest numbers. The rest are checked by scanning, so the
+    // test does not go stale when a system call is added: every accepted number must map
+    // back to itself, and the accepted numbers must be exactly 1..=42 with nothing beyond.
+    let accepted: Vec<u64> = (0..=u64::from(u16::MAX))
+        .filter(|&raw| {
+            SyscallNumber::from_u64(raw).is_some_and(|sc| {
+                assert_eq!(
+                    sc as u64, raw,
+                    "system call number {raw} decodes to another"
+                );
+                true
+            })
+        })
+        .collect();
+    assert_eq!(accepted, (1..=42).collect::<Vec<u64>>());
+    assert_eq!(SyscallNumber::from_u64(u64::MAX), None);
+    assert_eq!(SyscallNumber::from_u64((1 << 32) | 1), None);
 }
 
 #[test]
-fn tier1_abi_sys_error_roundtrip_all_7() {
+fn tier1_abi_sys_errors_are_pinned_and_contiguous() {
     let expected = [
         (1, SysError::InvalidCapability),
         (2, SysError::InsufficientRights),
@@ -103,6 +121,11 @@ fn tier1_abi_sys_error_roundtrip_all_7() {
         assert_eq!(variant as u64, raw);
         assert_eq!(SysError::from_u64(raw), Some(variant));
     }
+    let accepted: Vec<u64> = (0..=u64::from(u16::MAX))
+        .filter(|&raw| SysError::from_u64(raw).is_some())
+        .collect();
+    assert_eq!(accepted, (1..=7).collect::<Vec<u64>>());
+    assert_eq!(SysError::from_u64(u64::MAX), None);
 }
 
 #[test]
@@ -380,7 +403,13 @@ fn tier1_ipc_bootstrap_caps_layout() {
 
     let ep_cap = ipc.root_cspace.lookup(ep, Rights::ALL).unwrap();
     assert_eq!(ep_cap.badge, 0x5E14);
-    assert_eq!(ipc.root_cspace.occupied_count(), 15);
+    // 15 capabilities plus the supervisor's `IoSpace`, without which the kernel gives out no
+    // physical address.
+    assert_eq!(ipc.root_cspace.occupied_count(), 16);
+    assert!(
+        ipc.validate_iospace_for(0, CapId::BOOTSTRAP_IOSPACE, Rights::WRITE)
+            .is_ok()
+    );
     assert_eq!(
         ipc.validate_mmio_read32(CapId::BOOTSTRAP_NET_MMIO, 0),
         Ok(PhysAddr::new(0x1000_0000))
@@ -771,4 +800,122 @@ fn tier1_elf_ro_data_segment_and_custom_phentsize() {
     assert_eq!(parsed.segment_count(), 1);
     let seg = parsed.segments().next().unwrap();
     assert!(!seg.flags.writable && !seg.flags.executable && seg.flags.user);
+}
+
+// ============================================================================
+// 8. RELRO (read-only after relocation)
+// ============================================================================
+
+const PT_GNU_RELRO: u32 = 0x6474_e552;
+
+/// A PIE image with one writable segment of four pages (the first carries file data) and an
+/// optional `PT_GNU_RELRO` range.
+fn pie_with_relro(relro: Option<(u64, u64)>) -> Vec<u8> {
+    let mut phdrs = vec![PhdrSpec {
+        p_type: 1,
+        p_flags: 6, // PF_R | PF_W
+        p_offset: 64 + 2 * 56,
+        p_vaddr: 0x1_0000,
+        p_filesz: 16,
+        p_memsz: 4 * PAGE_SIZE,
+    }];
+    if let Some((vaddr, memsz)) = relro {
+        phdrs.push(PhdrSpec {
+            p_type: PT_GNU_RELRO,
+            p_flags: 4,
+            p_offset: 0,
+            p_vaddr: vaddr,
+            p_filesz: 0,
+            p_memsz: memsz,
+        });
+    } else {
+        // Keep the program-header count, and with it the payload offset, the same.
+        phdrs.push(PhdrSpec {
+            p_type: 4, // PT_NOTE
+            p_flags: 4,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+        });
+    }
+    build_elf64(0x1_0000, 3, host_elf_machine(), 56, &phdrs, &[0x5A; 16])
+}
+
+#[test]
+fn tier1_elf_relro_covers_whole_pages_only() {
+    use newos_kernel_core::elf::parse_elf64_with_base;
+    let base = 0x40_0000u64;
+    // Two whole pages.
+    let parsed =
+        parse_elf64_with_base(&pie_with_relro(Some((0x1_0000, 2 * PAGE_SIZE))), base).unwrap();
+    assert_eq!(
+        parsed.relro_page_range(),
+        Some((base + 0x1_0000, base + 0x1_2000))
+    );
+    // A range ending mid-page: the partial page also holds ordinary data and stays writable.
+    let parsed =
+        parse_elf64_with_base(&pie_with_relro(Some((0x1_0000, PAGE_SIZE + 0x800))), base).unwrap();
+    assert_eq!(
+        parsed.relro_page_range(),
+        Some((base + 0x1_0000, base + 0x1_1000))
+    );
+    // A range starting mid-page loses its first partial page too.
+    let parsed = parse_elf64_with_base(&pie_with_relro(Some((0x1_0800, PAGE_SIZE))), base).unwrap();
+    assert_eq!(parsed.relro_page_range(), None);
+    // No RELRO segment.
+    let parsed = parse_elf64_with_base(&pie_with_relro(None), base).unwrap();
+    assert_eq!(parsed.relro_page_range(), None);
+    // A RELRO range outside every writable segment is malformed.
+    assert_eq!(
+        parse_elf64_with_base(&pie_with_relro(Some((0x9_0000, PAGE_SIZE))), base).err(),
+        Some(SysError::InvalidArgument)
+    );
+    assert_eq!(
+        parse_elf64_with_base(&pie_with_relro(Some((0x1_3000, 2 * PAGE_SIZE))), base).err(),
+        Some(SysError::InvalidArgument)
+    );
+}
+
+#[test]
+fn tier1_loader_maps_relro_pages_read_only_after_relocation() {
+    let base = 0x40_0000u64;
+    let load = |image: &[u8]| {
+        let mut untyped = UntypedInventory::new();
+        assert!(untyped.push_raw_region(0x100_0000, 64 * PAGE_SIZE));
+        let mut vspace = MockVSpaceMapper::new(PhysAddr::new(0x9000));
+        newos_kernel_core::load_elf64_into_vspace(&mut vspace, image, &mut untyped, base, 0, 0, 2)
+            .unwrap();
+        vspace
+    };
+    let flags_at = |vspace: &MockVSpaceMapper, va: u64| {
+        vspace
+            .translate(VirtAddr::new_canonical(va).unwrap())
+            .expect("page is mapped")
+            .1
+    };
+
+    let vspace = load(&pie_with_relro(Some((0x1_0000, 2 * PAGE_SIZE))));
+    for page in [base + 0x1_0000, base + 0x1_1000] {
+        let flags = flags_at(&vspace, page);
+        assert!(
+            flags.user && !flags.writable && !flags.executable,
+            "{page:#x}"
+        );
+    }
+    for page in [base + 0x1_2000, base + 0x1_3000] {
+        assert!(
+            flags_at(&vspace, page).writable,
+            "{page:#x} is ordinary data"
+        );
+    }
+    // The remapped page still holds what was loaded into it.
+    let (pa, _) = vspace
+        .translate(VirtAddr::new_canonical(base + 0x1_0000).unwrap())
+        .unwrap();
+    assert_eq!(vspace.read_frame_slice(pa, 0, 16), vec![0x5A; 16]);
+
+    // Without a RELRO segment the whole segment stays writable.
+    let vspace = load(&pie_with_relro(None));
+    assert!(flags_at(&vspace, base + 0x1_0000).writable);
 }

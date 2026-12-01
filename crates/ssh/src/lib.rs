@@ -1,10 +1,16 @@
 #![no_std]
 
-//! `SSHv2` protocol engine (`newos-ssh-proto`).
+//! SSH-framed protocol engine (`newos-ssh-proto`).
+//!
+//! It uses the SSH binary packet format and message numbers with private algorithm names
+//! (`…@newos`). It offers no standard algorithm and does not interoperate with any `SSHv2`
+//! implementation.
+//!
+//! There is no rekeying: a session ends once one direction has carried `2^31` packets.
 //!
 //! Enforces a single NIST Level 5 post-quantum cryptographic suite:
-//! - **KEX:** `mlkem1024-sha3-512` (NIST FIPS 203 **ML-KEM-1024** + `SHA3-512`)
-//! - **Host & User Auth:** `ssh-mldsa87` (NIST FIPS 204 **ML-DSA-87**, hedged, domain-separated)
+//! - **KEX:** `mlkem1024-sha3-512@newos` (NIST FIPS 203 **ML-KEM-1024** + `SHA3-512`)
+//! - **Host & User Auth:** `mldsa87@newos` (NIST FIPS 204 **ML-DSA-87**, hedged, domain-separated)
 //! - **AEAD:** `chacha20-poly1305@openssh.com` (256-bit `ChaCha20` + Poly1305, encrypted length)
 //! - **KDF:** FIPS 202 `SHAKE256`
 //! - **Transport Hardening:** `kex-strict` (Terrapin CVE-2023-48795 mitigation)
@@ -24,7 +30,7 @@ use ml_kem::{
     B32 as KemB32, Ciphertext, DecapsulationKey1024, EncapsulationKey1024, MlKem1024, Seed,
 };
 use newos_abi::key_ipc::{MLDSA87_PK_BYTES, MLDSA87_SIG_BYTES};
-use newos_abi::sha3::{sha3_512, shake256};
+use newos_abi::sha3::{KEX_NONCE_BYTES, kex_exchange_hash, sha3_512, shake256};
 use wire::{MAX_PACKET_BODY, WireReader, WireWriter};
 use zeroize::Zeroize;
 
@@ -33,16 +39,15 @@ pub const SSH_BANNER: &[u8] = b"SSH-2.0-NewOS_PQ_0.1\r\n";
 pub const SSH_BANNER_NO_CRLF: &[u8] = b"SSH-2.0-NewOS_PQ_0.1";
 
 /// Algorithm identifiers for the supported suite.
-pub const ALG_KEX: &str = "mlkem1024-sha3-512";
+pub const ALG_KEX: &str = "mlkem1024-sha3-512@newos";
 pub const ALG_KEX_STRICT_S: &str = "kex-strict-s-v00@openssh.com";
 pub const ALG_KEX_STRICT_C: &str = "kex-strict-c-v00@openssh.com";
-pub const ALG_HOST_KEY: &str = "ssh-mldsa87";
+pub const ALG_HOST_KEY: &str = "mldsa87@newos";
 pub const ALG_CIPHER: &str = "chacha20-poly1305@openssh.com";
 pub const ALG_COMP: &str = "none";
 
-/// FIPS 204 ML-DSA-87 domain contexts (must match `newos-key-vault`).
-pub const CTX_KEX: &[u8] = b"newos-ssh-kex-v1";
-pub const CTX_USERAUTH: &[u8] = b"newos-ssh-userauth-v1";
+/// FIPS 204 ML-DSA-87 domain contexts, shared with `newos-key-vault` through `newos-abi`.
+pub use newos_abi::key_ipc::{CTX_KEX, CTX_USERAUTH};
 
 #[cfg(test)]
 const CTX_KEX_LEN: u8 = 16;
@@ -96,6 +101,9 @@ pub enum SshError {
     DisallowedRequest,
     VaultError,
     Disconnected,
+    HostKeyMismatch,
+    WindowExceeded,
+    KeyLifetimeExceeded,
 }
 
 impl core::fmt::Display for SshError {
@@ -111,6 +119,9 @@ impl core::fmt::Display for SshError {
             Self::DisallowedRequest => "disallowed SSH service or channel request",
             Self::VaultError => "key vault operation failed",
             Self::Disconnected => "SSH peer disconnected",
+            Self::HostKeyMismatch => "server host key does not match the pinned fingerprint",
+            Self::WindowExceeded => "peer sent more channel data than it was allowed",
+            Self::KeyLifetimeExceeded => "packet limit of the session keys reached",
         };
         f.write_str(msg)
     }
@@ -120,6 +131,110 @@ impl core::error::Error for SshError {}
 
 /// Abstract cryptographic vault interface implemented by `newos-ssh-pd` over `BOOTSTRAP_KEY_EP`
 /// (and by direct in-process `KeyVault` in host unit/E2E tests).
+/// Shell bytes carried per `CHANNEL_DATA` packet.
+const SHELL_DATA_CHUNK: usize = 960;
+/// Transmit-buffer space shell data never takes, so a `WINDOW_ADJUST` or a channel reply can
+/// still be queued while the buffer is full of shell data.
+const TX_CONTROL_RESERVE: usize = 128;
+/// Receive window announced for the session channel, in bytes (RFC 4254 section 5.2).
+const CHANNEL_WINDOW: u32 = 65_536;
+/// Largest `CHANNEL_DATA` payload accepted from the peer.
+const CHANNEL_MAX_PACKET: u32 = 1_024;
+/// Identifier each side gives its end of the one session channel.
+const LOCAL_CHANNEL_ID: u32 = 0;
+/// Packets one direction may carry under one set of keys. There is no rekeying: a session
+/// that reaches the limit ends, long before the 64-bit packet counter could repeat a nonce.
+const MAX_PACKETS_PER_KEY: u64 = 1 << 31;
+
+/// Flow-control state of the session channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelWindows {
+    /// Bytes the peer may still send.
+    recv: u32,
+    /// Bytes that may still be sent to the peer.
+    send: u32,
+    /// Largest data payload the peer accepts, capped at [`SHELL_DATA_CHUNK`].
+    send_max: usize,
+}
+
+impl ChannelWindows {
+    /// No channel is open: nothing may flow in either direction.
+    const fn closed() -> Self {
+        Self {
+            recv: 0,
+            send: 0,
+            send_max: 0,
+        }
+    }
+
+    /// State after a channel open, from the window and packet size the peer announced.
+    fn open(peer_window: u32, peer_max_packet: u32) -> Result<Self, SshError> {
+        if peer_max_packet == 0 {
+            return Err(SshError::MalformedPacket);
+        }
+        let send_max = usize::try_from(peer_max_packet)
+            .unwrap_or(SHELL_DATA_CHUNK)
+            .min(SHELL_DATA_CHUNK);
+        Ok(Self {
+            recv: CHANNEL_WINDOW,
+            send: peer_window,
+            send_max,
+        })
+    }
+
+    /// Account for `len` received data bytes. Returns the number of bytes to hand back to
+    /// the peer with a `WINDOW_ADJUST` once less than half the window is left.
+    fn receive(&mut self, len: usize) -> Result<Option<u32>, SshError> {
+        let len = u32::try_from(len).map_err(|_| SshError::WindowExceeded)?;
+        if len > CHANNEL_MAX_PACKET {
+            return Err(SshError::WindowExceeded);
+        }
+        self.recv = self.recv.checked_sub(len).ok_or(SshError::WindowExceeded)?;
+        if self.recv < CHANNEL_WINDOW / 2 {
+            let add = CHANNEL_WINDOW - self.recv;
+            self.recv = CHANNEL_WINDOW;
+            Ok(Some(add))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The peer granted `add` more bytes.
+    fn adjust(&mut self, add: u32) -> Result<(), SshError> {
+        self.send = self
+            .send
+            .checked_add(add)
+            .ok_or(SshError::MalformedPacket)?;
+        Ok(())
+    }
+
+    /// How many of `want` bytes fit in the next data packet.
+    fn sendable(&self, want: usize) -> usize {
+        want.min(self.send_max)
+            .min(usize::try_from(self.send).unwrap_or(usize::MAX))
+    }
+
+    /// `len` data bytes were queued for the peer.
+    fn sent(&mut self, len: usize) {
+        self.send = self
+            .send
+            .saturating_sub(u32::try_from(len).unwrap_or(u32::MAX));
+    }
+}
+/// Upper bound on the bytes a `CHANNEL_DATA` packet adds around its data: message type,
+/// channel id and string length (9), packet length and padding length (5), padding (at most
+/// 19) and the authentication tag (16).
+const SHELL_PACKET_OVERHEAD: usize = 64;
+
+/// A host signature over one key exchange, with the vault nonce it is bound to.
+#[derive(Clone)]
+pub struct KexSignature {
+    /// ML-DSA-87 signature over `kex_exchange_hash(transcript_hash, nonce)`.
+    pub signature: [u8; MLDSA87_SIG_BYTES],
+    /// Nonce the vault drew for this exchange; sent to the client in the KEX reply.
+    pub nonce: [u8; KEX_NONCE_BYTES],
+}
+
 pub trait KeyVaultClient {
     /// Retrieve the server's 2592-byte ML-DSA-87 host public key.
     ///
@@ -135,12 +250,13 @@ pub trait KeyVaultClient {
     /// Returns [`SshError::VaultError`] if the vault random budget is exhausted or IPC fails.
     fn random_32(&mut self) -> Result<[u8; 32], SshError>;
 
-    /// Sign the 64-byte KEX exchange hash `hash64` under `CTX_KEX`.
+    /// Sign one key exchange. The vault draws a fresh nonce, derives the exchange hash
+    /// `kex_exchange_hash(transcript_hash, nonce)` and signs it under `CTX_KEX`.
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::VaultError`] if signing is rate-limited, replayed, or IPC fails.
-    fn sign_kex_hash(&mut self, hash64: &[u8; 64]) -> Result<[u8; MLDSA87_SIG_BYTES], SshError>;
+    /// Returns [`SshError::VaultError`] if signing is rate-limited or IPC fails.
+    fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError>;
 
     /// Verify a client's ML-DSA-87 userauth signature against the vault's authorized keys.
     ///
@@ -162,7 +278,7 @@ fn name_list_contains(list: &str, needle: &str) -> bool {
     list.split(',').any(|item| item == needle)
 }
 
-/// Borrowed inputs to the `mlkem1024-sha3-512` exchange hash `H`.
+/// Borrowed inputs to the `mlkem1024-sha3-512@newos` exchange hash `H`.
 struct ExchangeHashInput<'a> {
     v_c: &'a [u8],
     v_s: &'a [u8],
@@ -174,7 +290,7 @@ struct ExchangeHashInput<'a> {
     k_shared_hash: &'a [u8; 64],
 }
 
-/// Compute the 64-byte `SHA3-512` exchange hash `H` for `mlkem1024-sha3-512`.
+/// Compute the 64-byte `SHA3-512` exchange hash `H` for `mlkem1024-sha3-512@newos`.
 ///
 /// `H = SHA3-512(string(V_C) || string(V_S) || string(I_C) || string(I_S)
 ///              || string(K_S) || string(Q_C) || string(Q_S) || string(K))`
@@ -242,6 +358,9 @@ fn encode_packet(
     seq: &mut u64,
     out: &mut [u8],
 ) -> Result<usize, SshError> {
+    if cipher.is_some() && *seq >= MAX_PACKETS_PER_KEY {
+        return Err(SshError::KeyLifetimeExceeded);
+    }
     let align = 8usize;
     let unpadded = if cipher.is_some() {
         1 + payload.len()
@@ -282,8 +401,8 @@ fn build_kexinit(role: KexRole, cookie: &[u8; 16], out: &mut [u8]) -> Result<usi
     w.write_u8(MSG_KEXINIT)?;
     w.write_raw(cookie)?;
     match role {
-        KexRole::Server => w.write_str("mlkem1024-sha3-512,kex-strict-s-v00@openssh.com")?,
-        KexRole::Client => w.write_str("mlkem1024-sha3-512,kex-strict-c-v00@openssh.com")?,
+        KexRole::Server => w.write_str("mlkem1024-sha3-512@newos,kex-strict-s-v00@openssh.com")?,
+        KexRole::Client => w.write_str("mlkem1024-sha3-512@newos,kex-strict-c-v00@openssh.com")?,
     }
     w.write_str(ALG_HOST_KEY)?;
     w.write_str(ALG_CIPHER)?;
@@ -396,6 +515,7 @@ pub struct SshServer {
     session_id: Option<[u8; 64]>,
     auth_attempts: u8,
     peer_channel_id: u32,
+    windows: ChannelWindows,
 }
 
 impl core::fmt::Debug for SshServer {
@@ -469,6 +589,7 @@ impl SshServer {
             session_id: None,
             auth_attempts: 0,
             peer_channel_id: 0,
+            windows: ChannelWindows::closed(),
         };
         s.queue_raw_tx(SSH_BANNER);
         s
@@ -502,6 +623,7 @@ impl SshServer {
         self.tx_seq = 0;
         self.auth_attempts = 0;
         self.peer_channel_id = 0;
+        self.windows = ChannelWindows::closed();
         self.queue_raw_tx(SSH_BANNER);
     }
 
@@ -539,6 +661,17 @@ impl SshServer {
         self.tx_len += take;
     }
 
+    /// Fuzzing builds only (`--cfg fuzzing`, set by `cargo fuzz`): encrypt and queue an
+    /// arbitrary payload as one packet under the session keys, so a fuzzer can reach the
+    /// peer's handling of authenticated packets of any type. Not compiled otherwise.
+    ///
+    /// # Errors
+    /// Returns [`SshError`] if the payload does not fit the transmit buffer.
+    #[cfg(fuzzing)]
+    pub fn fuzz_send_raw_payload(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        self.send_packet(payload)
+    }
+
     fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
         if self.tx_off > 0 {
             let rem = self.tx_len - self.tx_off;
@@ -561,20 +694,47 @@ impl SshServer {
     /// # Errors
     ///
     /// Returns [`SshError::PacketTooLarge`] if the internal transmit buffer has insufficient space.
-    pub fn send_shell_output(&mut self, data: &[u8]) -> Result<(), SshError> {
+    pub fn send_shell_output(&mut self, data: &[u8]) -> Result<usize, SshError> {
         if self.state != ServerState::ShellOpen || data.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut accepted = 0;
         let mut body = [0u8; 1024];
-        for chunk in data.chunks(960) {
+        while accepted < data.len() {
+            // Never more than the peer's window and packet size allow.
+            let take = self.windows.sendable(data.len() - accepted);
+            if take == 0 {
+                break;
+            }
+            // Take a chunk only if its whole packet fits in the transmit buffer. What does
+            // not fit stays with the caller, which offers it again once the peer has read
+            // more; nothing is half-queued or dropped.
+            let pending = self.tx_len - self.tx_off;
+            let free = self.tx_buf.len() - pending;
+            if free < take + SHELL_PACKET_OVERHEAD + TX_CONTROL_RESERVE {
+                break;
+            }
             let mut w = WireWriter::new(&mut body);
             w.write_u8(MSG_CHANNEL_DATA)?;
             w.write_u32(self.peer_channel_id)?;
-            w.write_string(chunk)?;
+            w.write_string(&data[accepted..accepted + take])?;
             let len = w.len();
             self.send_packet(&body[..len])?;
+            self.windows.sent(take);
+            accepted += take;
         }
-        Ok(())
+        Ok(accepted)
+    }
+
+    /// Hand `add` bytes of receive window back to the peer.
+    fn send_window_adjust(&mut self, add: u32) -> Result<(), SshError> {
+        let mut pkt = [0u8; 16];
+        let mut w = WireWriter::new(&mut pkt);
+        w.write_u8(MSG_CHANNEL_WINDOW_ADJUST)?;
+        w.write_u32(self.peer_channel_id)?;
+        w.write_u32(add)?;
+        let len = w.len();
+        self.send_packet(&pkt[..len])
     }
 
     /// Feed incoming TCP bytes from `newos-net-pd`. Any decrypted interactive shell input
@@ -671,6 +831,9 @@ impl SshServer {
             self.rx_buf[2],
             self.rx_buf[3],
         ];
+        if self.rx_cipher.is_some() && self.rx_seq >= MAX_PACKETS_PER_KEY {
+            return Err(SshError::KeyLifetimeExceeded);
+        }
         let packet_len = match &self.rx_cipher {
             Some(c) => c.decrypt_length(self.rx_seq, enc_len) as usize,
             None => u32::from_be_bytes(enc_len) as usize,
@@ -740,10 +903,11 @@ impl SshServer {
                 self.handle_kex_mlkem_init(payload, vault)
             }
             (ServerState::AwaitNewKeys, MSG_NEWKEYS) => {
-                if let Some(mut c2s_key) = self.pending_c2s.take() {
-                    self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_key));
-                    c2s_key.zeroize();
-                }
+                // Fail closed: without the derived key there is no cipher to switch to, and
+                // carrying on would continue the session in cleartext.
+                let mut c2s_key = self.pending_c2s.take().ok_or(SshError::CryptoFailure)?;
+                self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_key));
+                c2s_key.zeroize();
                 self.rx_seq = 0;
                 self.state = ServerState::AwaitServiceReq;
                 Ok(0)
@@ -774,17 +938,42 @@ impl SshServer {
             (ServerState::ShellOpen, MSG_CHANNEL_DATA) => {
                 let mut r = WireReader::new(payload);
                 let _ = r.read_u8()?;
-                let _recipient = r.read_u32()?;
+                let recipient = r.read_u32()?;
                 let data = r.read_string()?;
-                let take = data.len().min(shell_out.len());
-                shell_out[..take].copy_from_slice(&data[..take]);
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                // Never silently truncate channel data: if it does not fit the caller's
+                // buffer the stream would be corrupted, so fail the session instead.
+                let take = data.len();
+                if take > shell_out.len() {
+                    return Err(SshError::PacketTooLarge);
+                }
+                let adjust = self.windows.receive(take)?;
+                shell_out[..take].copy_from_slice(data);
+                if let Some(add) = adjust {
+                    self.send_window_adjust(add)?;
+                }
                 Ok(take)
             }
-            (ServerState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => Ok(0),
+            (ServerState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => {
+                let mut r = WireReader::new(payload);
+                let _ = r.read_u8()?;
+                let recipient = r.read_u32()?;
+                let add = r.read_u32()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                self.windows.adjust(add)?;
+                Ok(0)
+            }
             (_, MSG_CHANNEL_EOF | MSG_CHANNEL_CLOSE | MSG_DISCONNECT) => {
                 vault.close_session();
                 Err(SshError::Disconnected)
             }
+            // Once the receive cipher is active, the transport-layer filler messages must be
+            // accepted and ignored (RFC 4253 section 11). Before that they are rejected above.
+            (_, MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) if self.rx_cipher.is_some() => Ok(0),
             _ => Err(SshError::StrictKexViolation),
         }
     }
@@ -817,7 +1006,7 @@ impl SshServer {
 
         let kex_res = (|| -> Result<_, SshError> {
             let host_pk = vault.host_public_key()?;
-            let h = compute_exchange_hash(&ExchangeHashInput {
+            let transcript_hash = compute_exchange_hash(&ExchangeHashInput {
                 v_c: &self.client_banner[..self.client_banner_len],
                 v_s: SSH_BANNER_NO_CRLF,
                 i_c: &self.client_kexinit[..self.client_kexinit_len],
@@ -827,10 +1016,13 @@ impl SshServer {
                 q_s: ct.as_slice(),
                 k_shared_hash: &k_hash,
             })?;
-            let sig = vault.sign_kex_hash(&h)?;
-            Ok((host_pk, sig, h))
+            // The vault binds the transcript to a nonce of its own, so the exchange hash (and
+            // with it the session identifier) is fresh by construction.
+            let signed = vault.sign_kex_hash(&transcript_hash)?;
+            let h = kex_exchange_hash(&transcript_hash, &signed.nonce);
+            Ok((host_pk, signed, h))
         })();
-        let (host_pk, sig, h) = match kex_res {
+        let (host_pk, signed, h) = match kex_res {
             Ok(v) => v,
             Err(e) => {
                 k_hash.zeroize();
@@ -839,10 +1031,12 @@ impl SshServer {
         };
 
         let sid = *self.session_id.get_or_insert(h);
-        let (c2s, s2c) = derive_session_keys(&k_hash, &h, &sid);
+        let (mut c2s, mut s2c) = derive_session_keys(&k_hash, &h, &sid);
         k_hash.zeroize();
         self.pending_c2s = Some(c2s);
         self.pending_s2c = Some(s2c);
+        c2s.zeroize();
+        s2c.zeroize();
 
         // Send SSH_MSG_KEX_MLKEM_REPLY
         let mut reply = [0u8; MAX_PACKET_BODY];
@@ -850,16 +1044,18 @@ impl SshServer {
         w.write_u8(MSG_KEX_MLKEM_REPLY)?;
         w.write_string(&host_pk)?;
         w.write_string(ct.as_slice())?;
-        w.write_string(&sig)?;
+        w.write_string(&signed.signature)?;
+        w.write_string(&signed.nonce)?;
         let rlen = w.len();
         self.send_packet(&reply[..rlen])?;
 
         // Send SSH_MSG_NEWKEYS and activate TX cipher + strict-KEX seq reset
         self.send_packet(&[MSG_NEWKEYS])?;
-        if let Some(mut s2c_key) = self.pending_s2c.take() {
-            self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_key));
-            s2c_key.zeroize();
-        }
+        // Fail closed: without the derived key there is no cipher to switch to, and
+        // carrying on would continue the session in cleartext.
+        let mut s2c_key = self.pending_s2c.take().ok_or(SshError::CryptoFailure)?;
+        self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_key));
+        s2c_key.zeroize();
         self.tx_seq = 0;
         self.state = ServerState::AwaitNewKeys;
         Ok(0)
@@ -879,10 +1075,7 @@ impl SshServer {
         let username = r.read_str()?;
         let service = r.read_str()?;
         let method = r.read_str()?;
-        if !matches!(username, "newos" | "root")
-            || service != "ssh-connection"
-            || method != "publickey"
-        {
+        if username != "newos" || service != "ssh-connection" || method != "publickey" {
             self.send_userauth_failure()?;
             return Err(SshError::AuthFailed);
         }
@@ -925,8 +1118,8 @@ impl SshServer {
         let _ = r.read_u8()?;
         let ch_type = r.read_str()?;
         let sender_ch = r.read_u32()?;
-        let _init_win = r.read_u32()?;
-        let _max_pkt = r.read_u32()?;
+        let init_win = r.read_u32()?;
+        let max_pkt = r.read_u32()?;
         if ch_type != "session" {
             let mut fail = [0u8; 64];
             let mut w = WireWriter::new(&mut fail);
@@ -939,14 +1132,15 @@ impl SshServer {
             self.send_packet(&fail[..len])?;
             return Err(SshError::DisallowedRequest);
         }
+        self.windows = ChannelWindows::open(init_win, max_pkt)?;
         self.peer_channel_id = sender_ch;
         let mut conf = [0u8; 32];
         let mut w = WireWriter::new(&mut conf);
         w.write_u8(MSG_CHANNEL_OPEN_CONFIRMATION)?;
         w.write_u32(sender_ch)?;
-        w.write_u32(0)?; // local channel id 0
-        w.write_u32(65_536)?; // initial window
-        w.write_u32(1_024)?; // max packet
+        w.write_u32(LOCAL_CHANNEL_ID)?;
+        w.write_u32(CHANNEL_WINDOW)?;
+        w.write_u32(CHANNEL_MAX_PACKET)?;
         let len = w.len();
         self.send_packet(&conf[..len])?;
         Ok(0)
@@ -1047,6 +1241,8 @@ pub struct SshClient {
     username_len: usize,
     user_sk: SigningKey<MlDsa87>,
     user_pk: [u8; MLDSA87_PK_BYTES],
+    peer_channel_id: u32,
+    windows: ChannelWindows,
 }
 
 impl core::fmt::Debug for SshClient {
@@ -1108,7 +1304,7 @@ impl SshClient {
         username: &str,
         user_sk: SigningKey<MlDsa87>,
         policy: HostKeyPolicy,
-        kem_seed: [u8; 64],
+        kem_seed: &[u8; 64],
     ) -> Self {
         let expected_fingerprint = match policy {
             HostKeyPolicy::Pinned(fp) => Some(fp),
@@ -1125,11 +1321,11 @@ impl SshClient {
         clippy::large_stack_frames,
         clippy::large_unopt_stack_frames
     )]
-    pub fn new(
+    fn new(
         username: &str,
         user_sk: SigningKey<MlDsa87>,
         expected_fingerprint: Option<[u8; 64]>,
-        mut kem_seed: [u8; 64],
+        kem_seed: &[u8; 64],
     ) -> Self {
         let mut user_public_key = [0u8; MLDSA87_PK_BYTES];
         {
@@ -1139,8 +1335,7 @@ impl SshClient {
 
         let kem_dk = {
             let mut seed = Seed::default();
-            seed.copy_from_slice(&kem_seed);
-            kem_seed.zeroize();
+            seed.copy_from_slice(kem_seed);
             DecapsulationKey1024::from_seed(seed)
         };
         let mut kem_ek_bytes = [0u8; MLKEM1024_EK_BYTES];
@@ -1181,6 +1376,8 @@ impl SshClient {
             username_len: ulen,
             user_sk,
             user_pk: user_public_key,
+            peer_channel_id: 0,
+            windows: ChannelWindows::closed(),
         };
         c.queue_raw_tx(SSH_BANNER);
         c
@@ -1216,6 +1413,17 @@ impl SshClient {
         self.tx_len += take;
     }
 
+    /// Fuzzing builds only (`--cfg fuzzing`, set by `cargo fuzz`): encrypt and queue an
+    /// arbitrary payload as one packet under the session keys, so a fuzzer can reach the
+    /// peer's handling of authenticated packets of any type. Not compiled otherwise.
+    ///
+    /// # Errors
+    /// Returns [`SshError`] if the payload does not fit the transmit buffer.
+    #[cfg(fuzzing)]
+    pub fn fuzz_send_raw_payload(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        self.send_packet(payload)
+    }
+
     fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
         if self.tx_off > 0 {
             let rem = self.tx_len - self.tx_off;
@@ -1237,21 +1445,49 @@ impl SshClient {
     ///
     /// # Errors
     ///
-    /// Returns [`SshError::PacketTooLarge`] if the internal transmit buffer has insufficient space.
-    pub fn send_shell_input(&mut self, data: &[u8]) -> Result<(), SshError> {
+    /// Returns the number of bytes queued. Bytes beyond the server's receive window or the
+    /// transmit buffer are not taken: offer them again after more input from the server has
+    /// been fed in.
+    ///
+    /// Returns an [`SshError`] if a packet cannot be encoded.
+    pub fn send_shell_input(&mut self, data: &[u8]) -> Result<usize, SshError> {
         if self.state != ClientState::ShellOpen || data.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut accepted = 0;
         let mut body = [0u8; 1024];
-        for chunk in data.chunks(960) {
+        while accepted < data.len() {
+            // Never more than the server's window and packet size allow.
+            let take = self.windows.sendable(data.len() - accepted);
+            if take == 0 {
+                break;
+            }
+            let pending = self.tx_len - self.tx_off;
+            let free = self.tx_buf.len() - pending;
+            if free < take + SHELL_PACKET_OVERHEAD + TX_CONTROL_RESERVE {
+                break;
+            }
             let mut w = WireWriter::new(&mut body);
             w.write_u8(MSG_CHANNEL_DATA)?;
-            w.write_u32(0)?;
-            w.write_string(chunk)?;
+            w.write_u32(self.peer_channel_id)?;
+            w.write_string(&data[accepted..accepted + take])?;
             let len = w.len();
             self.send_packet(&body[..len])?;
+            self.windows.sent(take);
+            accepted += take;
         }
-        Ok(())
+        Ok(accepted)
+    }
+
+    /// Hand `add` bytes of receive window back to the peer.
+    fn send_window_adjust(&mut self, add: u32) -> Result<(), SshError> {
+        let mut pkt = [0u8; 16];
+        let mut w = WireWriter::new(&mut pkt);
+        w.write_u8(MSG_CHANNEL_WINDOW_ADJUST)?;
+        w.write_u32(self.peer_channel_id)?;
+        w.write_u32(add)?;
+        let len = w.len();
+        self.send_packet(&pkt[..len])
     }
 
     /// Feed incoming TCP bytes from the SSH server. Any decrypted shell output is written into
@@ -1318,6 +1554,9 @@ impl SshClient {
                     self.rx_buf[2],
                     self.rx_buf[3],
                 ];
+                if self.rx_cipher.is_some() && self.rx_seq >= MAX_PACKETS_PER_KEY {
+                    return Err(SshError::KeyLifetimeExceeded);
+                }
                 let packet_len = match &self.rx_cipher {
                     Some(c) => c.decrypt_length(self.rx_seq, enc_len) as usize,
                     None => u32::from_be_bytes(enc_len) as usize,
@@ -1361,6 +1600,7 @@ impl SshClient {
         Ok(written)
     }
 
+    #[allow(clippy::too_many_lines)] // One dispatcher for every server message type.
     fn handle_server_msg(
         &mut self,
         payload: &[u8],
@@ -1390,10 +1630,11 @@ impl SshClient {
                 self.handle_kex_mlkem_reply(payload)
             }
             (ClientState::AwaitNewKeys, MSG_NEWKEYS) => {
-                if let Some(mut s2c_k) = self.pending_s2c.take() {
-                    self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_k));
-                    s2c_k.zeroize();
-                }
+                // Fail closed: without the derived key there is no cipher to switch to, and
+                // carrying on would continue the session in cleartext.
+                let mut s2c_k = self.pending_s2c.take().ok_or(SshError::CryptoFailure)?;
+                self.rx_cipher = Some(OpenSshChaCha20Poly1305::new(&s2c_k));
+                s2c_k.zeroize();
                 self.rx_seq = 0;
 
                 let mut req = [0u8; 64];
@@ -1413,9 +1654,9 @@ impl SshClient {
                 let mut w = WireWriter::new(&mut open);
                 w.write_u8(MSG_CHANNEL_OPEN)?;
                 w.write_str("session")?;
-                w.write_u32(0)?;
-                w.write_u32(65_536)?;
-                w.write_u32(1_024)?;
+                w.write_u32(LOCAL_CHANNEL_ID)?;
+                w.write_u32(CHANNEL_WINDOW)?;
+                w.write_u32(CHANNEL_MAX_PACKET)?;
                 let len = w.len();
                 self.send_packet(&open[..len])?;
                 self.state = ClientState::AwaitChannelOpen;
@@ -1423,10 +1664,21 @@ impl SshClient {
             }
             (ClientState::AwaitUserAuth, MSG_USERAUTH_FAILURE) => Err(SshError::AuthFailed),
             (ClientState::AwaitChannelOpen, MSG_CHANNEL_OPEN_CONFIRMATION) => {
+                let mut r = WireReader::new(payload);
+                let _ = r.read_u8()?;
+                let recipient = r.read_u32()?;
+                let server_channel = r.read_u32()?;
+                let window = r.read_u32()?;
+                let max_packet = r.read_u32()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                self.peer_channel_id = server_channel;
+                self.windows = ChannelWindows::open(window, max_packet)?;
                 let mut sh = [0u8; 32];
                 let mut w = WireWriter::new(&mut sh);
                 w.write_u8(MSG_CHANNEL_REQUEST)?;
-                w.write_u32(0)?;
+                w.write_u32(self.peer_channel_id)?;
                 w.write_str("shell")?;
                 w.write_bool(true)?;
                 let len = w.len();
@@ -1441,15 +1693,40 @@ impl SshClient {
             (ClientState::ShellOpen, MSG_CHANNEL_DATA) => {
                 let mut r = WireReader::new(payload);
                 let _ = r.read_u8()?;
-                let _rec = r.read_u32()?;
+                let recipient = r.read_u32()?;
                 let data = r.read_string()?;
-                let take = data.len().min(shell_out.len());
-                shell_out[..take].copy_from_slice(&data[..take]);
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                // Never silently truncate channel data: if it does not fit the caller's
+                // buffer the stream would be corrupted, so fail the session instead.
+                let take = data.len();
+                if take > shell_out.len() {
+                    return Err(SshError::PacketTooLarge);
+                }
+                let adjust = self.windows.receive(take)?;
+                shell_out[..take].copy_from_slice(data);
+                if let Some(add) = adjust {
+                    self.send_window_adjust(add)?;
+                }
                 Ok(take)
+            }
+            (ClientState::ShellOpen, MSG_CHANNEL_WINDOW_ADJUST) => {
+                let mut r = WireReader::new(payload);
+                let _ = r.read_u8()?;
+                let recipient = r.read_u32()?;
+                let add = r.read_u32()?;
+                if recipient != LOCAL_CHANNEL_ID {
+                    return Err(SshError::DisallowedRequest);
+                }
+                self.windows.adjust(add)?;
+                Ok(0)
             }
             (_, MSG_CHANNEL_EOF | MSG_CHANNEL_CLOSE | MSG_DISCONNECT) => {
                 Err(SshError::Disconnected)
             }
+            // See the server: filler messages are ignored once the receive cipher is active.
+            (_, MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED) if self.rx_cipher.is_some() => Ok(0),
             _ => Err(SshError::StrictKexViolation),
         }
     }
@@ -1460,17 +1737,21 @@ impl SshClient {
         let host_pk = r.read_string()?;
         let ct_bytes = r.read_string()?;
         let sig_bytes = r.read_string()?;
+        let nonce_bytes = r.read_string()?;
         if host_pk.len() != MLDSA87_PK_BYTES
             || ct_bytes.len() != MLKEM1024_CT_BYTES
             || sig_bytes.len() != MLDSA87_SIG_BYTES
+            || nonce_bytes.len() != KEX_NONCE_BYTES
         {
             return Err(SshError::MalformedPacket);
         }
+        let mut vault_nonce = [0u8; KEX_NONCE_BYTES];
+        vault_nonce.copy_from_slice(nonce_bytes);
         let fp = sha3_512(host_pk);
         if let Some(expected) = self.expected_fingerprint
             && fp != expected
         {
-            return Err(SshError::CryptoFailure);
+            return Err(SshError::HostKeyMismatch);
         }
         self.host_fingerprint = Some(fp);
 
@@ -1482,7 +1763,7 @@ impl SshClient {
         ss.zeroize();
 
         let verify_res = (|| {
-            let h = compute_exchange_hash(&ExchangeHashInput {
+            let transcript_hash = compute_exchange_hash(&ExchangeHashInput {
                 v_c: SSH_BANNER_NO_CRLF,
                 v_s: &self.server_banner[..self.server_banner_len],
                 i_c: &self.client_kexinit[..self.client_kexinit_len],
@@ -1492,6 +1773,7 @@ impl SshClient {
                 q_s: ct_bytes,
                 k_shared_hash: &k_hash,
             })?;
+            let h = kex_exchange_hash(&transcript_hash, &vault_nonce);
 
             // Verify server's ML-DSA-87 KEX signature under FIPS 204 CTX_KEX
             let mut pk_arr = EncodedVerifyingKey::<MlDsa87>::default();
@@ -1514,16 +1796,19 @@ impl SshClient {
         };
 
         let sid = *self.session_id.get_or_insert(h);
-        let (c2s, s2c) = derive_session_keys(&k_hash, &h, &sid);
+        let (mut c2s, mut s2c) = derive_session_keys(&k_hash, &h, &sid);
         k_hash.zeroize();
         self.pending_c2s = Some(c2s);
         self.pending_s2c = Some(s2c);
+        c2s.zeroize();
+        s2c.zeroize();
 
         self.send_packet(&[MSG_NEWKEYS])?;
-        if let Some(mut c2s_k) = self.pending_c2s.take() {
-            self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_k));
-            c2s_k.zeroize();
-        }
+        // Fail closed: without the derived key there is no cipher to switch to, and
+        // carrying on would continue the session in cleartext.
+        let mut c2s_k = self.pending_c2s.take().ok_or(SshError::CryptoFailure)?;
+        self.tx_cipher = Some(OpenSshChaCha20Poly1305::new(&c2s_k));
+        c2s_k.zeroize();
         self.tx_seq = 0;
         self.state = ClientState::AwaitNewKeys;
         Ok(0)
@@ -1601,19 +1886,19 @@ mod tests {
             Ok([self.counter; 32])
         }
 
-        fn sign_kex_hash(
-            &mut self,
-            hash64: &[u8; 64],
-        ) -> Result<[u8; MLDSA87_SIG_BYTES], SshError> {
+        fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError> {
+            self.counter = self.counter.wrapping_add(1);
+            let nonce = [self.counter; KEX_NONCE_BYTES];
+            let exchange_hash = kex_exchange_hash(transcript_hash, &nonce);
             let prefix = [0u8, CTX_KEX_LEN];
             let sig = self
                 .host_sk
                 .expanded_key()
-                .sign_internal(&[&prefix, CTX_KEX, hash64], &DsaB32::default());
-            let mut out = [0u8; MLDSA87_SIG_BYTES];
-            out.copy_from_slice(sig.encode().as_slice());
-            self.pending_sid = Some(*hash64);
-            Ok(out)
+                .sign_internal(&[&prefix, CTX_KEX, &exchange_hash], &DsaB32::default());
+            let mut signature = [0u8; MLDSA87_SIG_BYTES];
+            signature.copy_from_slice(sig.encode().as_slice());
+            self.pending_sid = Some(exchange_hash);
+            Ok(KexSignature { signature, nonce })
         }
 
         fn verify_user_auth(
@@ -1657,7 +1942,8 @@ mod tests {
         let expected_fp = sha3_512(&vault.host_pk);
 
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_signing_key, Some(expected_fp), [0x99u8; 64]);
+        let mut client =
+            SshClient::new("newos", user_signing_key, Some(expected_fp), &[0x99u8; 64]);
 
         let mut s_shell_buf = [0u8; 256];
         let mut c_shell_buf = [0u8; 256];
@@ -1709,6 +1995,486 @@ mod tests {
             .feed_rx(&wire[..s_len], [0; 16], [0; 32], &mut c_shell_buf)
             .unwrap();
         assert_eq!(&c_shell_buf[..n_out], b"count: 5\n");
+
+        // Filler messages after authentication are accepted and ignored in both directions,
+        // and the session keeps working afterwards.
+        for filler in [MSG_IGNORE, MSG_DEBUG, MSG_UNIMPLEMENTED] {
+            client.send_packet(&[filler, 0, 0, 0, 0]).unwrap();
+            let len = client.pending_tx().len();
+            wire[..len].copy_from_slice(client.pending_tx());
+            client.consume_tx(len);
+            assert_eq!(
+                server.feed_rx(&wire[..len], &mut vault, &mut s_shell_buf),
+                Ok(0),
+                "server must ignore message type {filler} after authentication"
+            );
+            server.send_packet(&[filler, 0, 0, 0, 0]).unwrap();
+            let len = server.pending_tx().len();
+            wire[..len].copy_from_slice(server.pending_tx());
+            server.consume_tx(len);
+            assert_eq!(
+                client.feed_rx(&wire[..len], [0; 16], [0; 32], &mut c_shell_buf),
+                Ok(0),
+                "client must ignore message type {filler} after authentication"
+            );
+        }
+        assert!(server.is_shell_open());
+        client.send_shell_input(b"sys\n").unwrap();
+        let c_len = client.pending_tx().len();
+        wire[..c_len].copy_from_slice(client.pending_tx());
+        client.consume_tx(c_len);
+        let n_in = server
+            .feed_rx(&wire[..c_len], &mut vault, &mut s_shell_buf)
+            .unwrap();
+        assert_eq!(&s_shell_buf[..n_in], b"sys\n");
+    }
+
+    /// A server and client that have completed the handshake and opened the shell channel.
+    /// Runs a test body on a 32 MiB stack. Two protocol engines, a vault and the working
+    /// buffers of these tests exceed the default 2 MiB test-thread stack in debug builds.
+    fn on_large_stack(body: fn()) {
+        extern crate std;
+        let worker = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .expect("spawn test thread");
+        if let Err(panic) = worker.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn kexinit_offers_only_private_algorithm_names() {
+        assert!(ALG_KEX.ends_with("@newos"));
+        assert!(ALG_HOST_KEY.ends_with("@newos"));
+        let mut buf = [0u8; 256];
+        let n = build_kexinit(KexRole::Server, &[0u8; 16], &mut buf).unwrap();
+        // Skip the message type and the 16-byte cookie.
+        let mut r = WireReader::new(&buf[17..n]);
+        assert_eq!(r.read_str().unwrap().split(',').next(), Some(ALG_KEX));
+        assert_eq!(r.read_str(), Ok(ALG_HOST_KEY));
+        let n = build_kexinit(KexRole::Client, &[0u8; 16], &mut buf).unwrap();
+        let mut r = WireReader::new(&buf[17..n]);
+        assert_eq!(r.read_str().unwrap().split(',').next(), Some(ALG_KEX));
+        assert_eq!(r.read_str(), Ok(ALG_HOST_KEY));
+    }
+
+    fn open_shell_pair() -> (SshServer, MockVault, SshClient) {
+        let mut user_seed = DsaB32::default();
+        user_seed.as_mut_slice().fill(0x77);
+        let user_signing_key = SigningKey::<MlDsa87>::from_seed(&user_seed);
+        let mut user_pk = [0u8; MLDSA87_PK_BYTES];
+        user_pk.copy_from_slice(user_signing_key.verifying_key().encode().as_slice());
+        let mut vault = MockVault::new(&user_pk);
+        let mut server = SshServer::new();
+        let mut client = SshClient::new("newos", user_signing_key, None, &[0x99u8; 64]);
+        let mut s_shell = [0u8; 256];
+        let mut c_shell = [0u8; 256];
+        let mut tmp = [0u8; MAX_PACKET_BODY + 64];
+        for _ in 0..12 {
+            let n = server.pending_tx().len();
+            if n > 0 {
+                tmp[..n].copy_from_slice(server.pending_tx());
+                server.consume_tx(n);
+                let _ = client
+                    .feed_rx(&tmp[..n], [0x11; 16], [0x22; 32], &mut c_shell)
+                    .expect("client rx");
+            }
+            let n = client.pending_tx().len();
+            if n > 0 {
+                tmp[..n].copy_from_slice(client.pending_tx());
+                client.consume_tx(n);
+                let _ = server
+                    .feed_rx(&tmp[..n], &mut vault, &mut s_shell)
+                    .expect("server rx");
+            }
+        }
+        assert!(server.is_shell_open());
+        assert_eq!(client.state(), ClientState::ShellOpen);
+        (server, vault, client)
+    }
+
+    /// Move everything the client has queued to the server; returns the shell bytes delivered.
+    fn deliver_to_server(
+        client: &mut SshClient,
+        server: &mut SshServer,
+        vault: &mut MockVault,
+        sink: &mut [u8],
+    ) -> Result<usize, SshError> {
+        let mut wire = [0u8; 2048];
+        let mut total = 0;
+        while !client.pending_tx().is_empty() {
+            let n = client.pending_tx().len().min(wire.len());
+            wire[..n].copy_from_slice(&client.pending_tx()[..n]);
+            client.consume_tx(n);
+            total += server.feed_rx(&wire[..n], vault, &mut sink[total..])?;
+        }
+        Ok(total)
+    }
+
+    /// Move everything the server has queued to the client; returns the shell bytes delivered.
+    fn deliver_to_client(
+        server: &mut SshServer,
+        client: &mut SshClient,
+        sink: &mut [u8],
+    ) -> Result<usize, SshError> {
+        let mut wire = [0u8; 2048];
+        let mut total = 0;
+        while !server.pending_tx().is_empty() {
+            let n = server.pending_tx().len().min(wire.len());
+            wire[..n].copy_from_slice(&server.pending_tx()[..n]);
+            server.consume_tx(n);
+            total += client.feed_rx(&wire[..n], [0; 16], [0; 32], &mut sink[total..])?;
+        }
+        Ok(total)
+    }
+
+    #[test]
+    fn shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust() {
+        on_large_stack(shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust_body);
+    }
+
+    #[allow(clippy::large_stack_arrays)] // Runs on a 32 MiB stack (`on_large_stack`).
+    fn shell_input_stops_at_the_servers_window_and_resumes_after_an_adjust_body() {
+        const TOTAL: usize = 200_000;
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let mut source = [0u8; TOTAL];
+        for (i, b) in source.iter_mut().enumerate() {
+            *b = (i * 13 + 5).to_le_bytes()[0];
+        }
+        let mut received = [0u8; TOTAL];
+        let mut received_len = 0usize;
+        let mut c_sink = [0u8; 4096];
+        let mut offered = 0usize;
+        let mut stalls = 0usize;
+        // The client's packets reach the server, but nothing from the server reaches the
+        // client: the client must stop by itself once the announced window is used up.
+        loop {
+            let accepted = client.send_shell_input(&source[offered..]).unwrap();
+            offered += accepted;
+            let got = {
+                // Withhold the server's replies by parking them in the server's buffer.
+                let mut wire = [0u8; 2048];
+                let mut total = 0;
+                while !client.pending_tx().is_empty() {
+                    let n = client.pending_tx().len().min(wire.len());
+                    wire[..n].copy_from_slice(&client.pending_tx()[..n]);
+                    client.consume_tx(n);
+                    total += server
+                        .feed_rx(
+                            &wire[..n],
+                            &mut vault,
+                            &mut received[received_len + total..],
+                        )
+                        .unwrap();
+                }
+                total
+            };
+            received_len += got;
+            if accepted == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            offered,
+            usize::try_from(CHANNEL_WINDOW).unwrap(),
+            "the client must send exactly the window the server announced"
+        );
+        // Now let the server's window adjustments through and finish the transfer.
+        while offered < source.len() {
+            let n = deliver_to_client(&mut server, &mut client, &mut c_sink).unwrap();
+            assert_eq!(n, 0, "the server sent no shell output");
+            let accepted = client.send_shell_input(&source[offered..]).unwrap();
+            if accepted == 0 {
+                stalls += 1;
+                assert!(stalls < 8, "the client never regained window");
+            }
+            offered += accepted;
+            received_len += deliver_to_server(
+                &mut client,
+                &mut server,
+                &mut vault,
+                &mut received[received_len..],
+            )
+            .unwrap();
+        }
+        assert_eq!(received_len, TOTAL);
+        assert!(
+            received == source,
+            "shell input arrived altered or out of order"
+        );
+    }
+
+    #[test]
+    fn shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust() {
+        on_large_stack(shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust_body);
+    }
+
+    #[allow(clippy::large_stack_arrays)] // Runs on a 32 MiB stack (`on_large_stack`).
+    fn shell_output_stops_at_the_clients_window_and_resumes_after_an_adjust_body() {
+        const TOTAL: usize = 200_000;
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let mut source = [0u8; TOTAL];
+        for (i, b) in source.iter_mut().enumerate() {
+            *b = (i * 29 + 3).to_le_bytes()[0];
+        }
+        let mut received = [0u8; TOTAL];
+        let mut received_len = 0usize;
+        let mut s_sink = [0u8; 64];
+        let mut offered = 0usize;
+        // The client reads everything but its window adjustments never reach the server.
+        loop {
+            let accepted = server.send_shell_output(&source[offered..]).unwrap();
+            offered += accepted;
+            received_len +=
+                deliver_to_client(&mut server, &mut client, &mut received[received_len..]).unwrap();
+            if accepted == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            offered,
+            usize::try_from(CHANNEL_WINDOW).unwrap(),
+            "the server must send exactly the window the client announced"
+        );
+        let mut stalls = 0usize;
+        while offered < source.len() {
+            let n = deliver_to_server(&mut client, &mut server, &mut vault, &mut s_sink).unwrap();
+            assert_eq!(n, 0, "the client sent no shell input");
+            let accepted = server.send_shell_output(&source[offered..]).unwrap();
+            if accepted == 0 {
+                stalls += 1;
+                assert!(stalls < 8, "the server never regained window");
+            }
+            offered += accepted;
+            received_len +=
+                deliver_to_client(&mut server, &mut client, &mut received[received_len..]).unwrap();
+        }
+        assert_eq!(received_len, TOTAL);
+        assert!(
+            received == source,
+            "shell output arrived altered or out of order"
+        );
+    }
+
+    #[test]
+    fn channel_data_for_another_channel_or_beyond_the_packet_limit_ends_the_session() {
+        on_large_stack(channel_data_for_another_channel_or_beyond_the_packet_limit_body);
+    }
+
+    fn channel_data_for_another_channel_or_beyond_the_packet_limit_body() {
+        let mut sink = [0u8; 4096];
+        // Data addressed to a channel the server never opened.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        client.peer_channel_id = 7;
+        assert_eq!(client.send_shell_input(b"ls\n"), Ok(3));
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Err(SshError::DisallowedRequest)
+        );
+
+        // A data packet larger than the size the server announced.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let oversized = [b'x'; 1_025];
+        let mut body = [0u8; 1_100];
+        let mut w = WireWriter::new(&mut body);
+        w.write_u8(MSG_CHANNEL_DATA).unwrap();
+        w.write_u32(LOCAL_CHANNEL_ID).unwrap();
+        w.write_string(&oversized).unwrap();
+        let len = w.len();
+        client.send_packet(&body[..len]).unwrap();
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Err(SshError::WindowExceeded)
+        );
+
+        // A window adjustment that would overflow the counter.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        let mut pkt = [0u8; 16];
+        let mut w = WireWriter::new(&mut pkt);
+        w.write_u8(MSG_CHANNEL_WINDOW_ADJUST).unwrap();
+        w.write_u32(LOCAL_CHANNEL_ID).unwrap();
+        w.write_u32(u32::MAX).unwrap();
+        let len = w.len();
+        client.send_packet(&pkt[..len]).unwrap();
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Err(SshError::MalformedPacket)
+        );
+    }
+
+    #[test]
+    fn a_session_ends_when_its_keys_have_carried_their_packet_limit() {
+        on_large_stack(a_session_ends_when_its_keys_have_carried_their_packet_limit_body);
+    }
+
+    fn a_session_ends_when_its_keys_have_carried_their_packet_limit_body() {
+        let mut sink = [0u8; 256];
+        // Sending side: the last allowed packet goes out, the next one does not.
+        let (mut server, _vault, _client) = open_shell_pair();
+        server.tx_seq = MAX_PACKETS_PER_KEY - 1;
+        assert_eq!(server.send_shell_output(b"a"), Ok(1));
+        assert_eq!(
+            server.send_shell_output(b"b"),
+            Err(SshError::KeyLifetimeExceeded)
+        );
+
+        // Receiving side: a packet numbered past the limit is refused before decryption.
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        client.tx_seq = MAX_PACKETS_PER_KEY - 1;
+        server.rx_seq = MAX_PACKETS_PER_KEY - 1;
+        assert_eq!(client.send_shell_input(b"a"), Ok(1));
+        assert_eq!(
+            deliver_to_server(&mut client, &mut server, &mut vault, &mut sink),
+            Ok(1)
+        );
+        server.rx_seq = MAX_PACKETS_PER_KEY;
+        assert_eq!(
+            server.feed_rx(&[0u8; 64], &mut vault, &mut sink),
+            Err(SshError::KeyLifetimeExceeded)
+        );
+    }
+
+    #[test]
+    fn shell_output_beyond_the_transmit_buffer_is_held_back_not_lost() {
+        on_large_stack(shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body);
+    }
+
+    #[allow(clippy::large_stack_arrays)] // Runs on a 32 MiB stack (`on_large_stack`).
+    fn shell_output_beyond_the_transmit_buffer_is_held_back_not_lost_body() {
+        let (mut server, _vault, mut client) = open_shell_pair();
+        // More shell output than the transmit buffer can hold at once.
+        let mut source = [0u8; 40_000];
+        for (i, b) in source.iter_mut().enumerate() {
+            *b = (i * 31 + 7).to_le_bytes()[0];
+        }
+        let mut received = [0u8; 40_000];
+        let mut received_len = 0usize;
+        let mut wire = [0u8; 2048];
+        let mut c_shell = [0u8; 4096];
+        let mut offered = 0usize;
+        let mut held_back = 0usize;
+        let mut stalls = 0usize;
+        while offered < source.len() {
+            let end = (offered + 256).min(source.len());
+            let accepted = server
+                .send_shell_output(&source[offered..end])
+                .expect("queueing shell output must never fail for lack of space");
+            assert!(accepted <= end - offered);
+            // Fail instead of spinning if the server stops accepting output altogether.
+            stalls = if accepted == 0 { stalls + 1 } else { 0 };
+            assert!(stalls < 8, "the server never accepted more shell output");
+            if accepted < end - offered {
+                // The buffer is full: the rest was refused, not dropped. Let the peer read.
+                held_back += 1;
+                while !server.pending_tx().is_empty() {
+                    let n = server.pending_tx().len().min(wire.len());
+                    wire[..n].copy_from_slice(&server.pending_tx()[..n]);
+                    server.consume_tx(n);
+                    let got = client
+                        .feed_rx(&wire[..n], [0; 16], [0; 32], &mut c_shell)
+                        .expect("client rx");
+                    received[received_len..received_len + got].copy_from_slice(&c_shell[..got]);
+                    received_len += got;
+                }
+            }
+            offered += accepted;
+        }
+        while !server.pending_tx().is_empty() {
+            let n = server.pending_tx().len().min(wire.len());
+            wire[..n].copy_from_slice(&server.pending_tx()[..n]);
+            server.consume_tx(n);
+            let got = client
+                .feed_rx(&wire[..n], [0; 16], [0; 32], &mut c_shell)
+                .expect("client rx");
+            received[received_len..received_len + got].copy_from_slice(&c_shell[..got]);
+            received_len += got;
+        }
+        assert!(held_back > 0, "the test must fill the transmit buffer");
+        assert_eq!(received_len, source.len());
+        assert!(
+            received == source,
+            "shell output arrived altered or out of order"
+        );
+    }
+
+    #[test]
+    fn channel_data_larger_than_the_callers_buffer_fails_instead_of_truncating() {
+        on_large_stack(
+            channel_data_larger_than_the_callers_buffer_fails_instead_of_truncating_body,
+        );
+    }
+
+    fn channel_data_larger_than_the_callers_buffer_fails_instead_of_truncating_body() {
+        let (mut server, mut vault, mut client) = open_shell_pair();
+        client.send_shell_input(&[b'x'; 200]).unwrap();
+        let n = client.pending_tx().len();
+        let mut wire = [0u8; 1024];
+        wire[..n].copy_from_slice(client.pending_tx());
+        client.consume_tx(n);
+        // The server-side caller only has room for 64 bytes.
+        let mut small = [0u8; 64];
+        assert_eq!(
+            server.feed_rx(&wire[..n], &mut vault, &mut small),
+            Err(SshError::PacketTooLarge)
+        );
+    }
+
+    #[test]
+    fn newkeys_without_a_derived_key_fails_closed() {
+        // A server that is told to switch keys without having derived any must refuse rather
+        // than continue the session in cleartext.
+        let mut vault = MockVault::new(&[0u8; MLDSA87_PK_BYTES]);
+        let mut server = SshServer::new();
+        let mut shell = [0u8; 64];
+        assert_eq!(server.feed_rx(SSH_BANNER, &mut vault, &mut shell), Ok(0));
+        server.state = ServerState::AwaitNewKeys;
+        assert!(server.pending_c2s.is_none());
+        let mut pkt = [0u8; 64];
+        let mut seq = 0u64;
+        let n = encode_packet(&[MSG_NEWKEYS], None, &mut seq, &mut pkt).unwrap();
+        assert_eq!(
+            server.feed_rx(&pkt[..n], &mut vault, &mut shell),
+            Err(SshError::CryptoFailure)
+        );
+        assert!(server.rx_cipher.is_none());
+        assert_ne!(server.state, ServerState::AwaitServiceReq);
+    }
+
+    #[test]
+    fn userauth_rejects_login_names_other_than_newos() {
+        // The key is authorized; only the login name differs from the one accepted name.
+        let mut user_seed = DsaB32::default();
+        user_seed.as_mut_slice().fill(0x77);
+        let user_signing_key = SigningKey::<MlDsa87>::from_seed(&user_seed);
+        let mut user_pk = [0u8; MLDSA87_PK_BYTES];
+        user_pk.copy_from_slice(user_signing_key.verifying_key().encode().as_slice());
+        let mut vault = MockVault::new(&user_pk);
+        let mut server = SshServer::new();
+        let mut client = SshClient::new("root", user_signing_key, None, &[0x99u8; 64]);
+        let mut wire = [0u8; MAX_PACKET_BODY + 64];
+        let mut s_shell = [0u8; 64];
+        let mut c_shell = [0u8; 64];
+        let mut server_err = None;
+        for _ in 0..32 {
+            let c_len = client.pending_tx().len();
+            if c_len > 0 {
+                wire[..c_len].copy_from_slice(client.pending_tx());
+                client.consume_tx(c_len);
+                if let Err(e) = server.feed_rx(&wire[..c_len], &mut vault, &mut s_shell) {
+                    server_err = Some(e);
+                    break;
+                }
+            }
+            let s_len = server.pending_tx().len();
+            if s_len > 0 {
+                wire[..s_len].copy_from_slice(server.pending_tx());
+                server.consume_tx(s_len);
+                let _ = client.feed_rx(&wire[..s_len], [7; 16], [9; 32], &mut c_shell);
+            }
+        }
+        assert_eq!(server_err, Some(SshError::AuthFailed));
+        assert!(!server.is_shell_open());
     }
 
     #[test]
@@ -1789,7 +2555,7 @@ mod tests {
         let mut vault = MockVault::new(&user_pk);
         let wrong_fp = [0xAAu8; 64];
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_signing_key, Some(wrong_fp), [0x12u8; 64]);
+        let mut client = SshClient::new("newos", user_signing_key, Some(wrong_fp), &[0x12u8; 64]);
         let mut s_buf = [0u8; 64];
         let mut c_buf = [0u8; 64];
 
@@ -1801,11 +2567,11 @@ mod tests {
                 tmp[..n].copy_from_slice(server.pending_tx());
                 server.consume_tx(n);
                 match client.feed_rx(&tmp[..n], [0x33; 16], [0x44; 32], &mut c_buf) {
-                    Err(SshError::CryptoFailure | SshError::AuthFailed) => {
+                    Err(SshError::HostKeyMismatch) => {
                         saw_fp_err = true;
                         break;
                     }
-                    Err(other) => panic!("expected CryptoFailure/AuthFailed, got {other:?}"),
+                    Err(other) => panic!("expected HostKeyMismatch, got {other:?}"),
                     Ok(_) => {}
                 }
             }
@@ -1830,7 +2596,7 @@ mod tests {
         let mut vault = MockVault::new(&[0xEEu8; MLDSA87_PK_BYTES]);
         let expected_fp = sha3_512(&vault.host_pk);
         let mut server = SshServer::new();
-        let mut client = SshClient::new("newos", user_sk, Some(expected_fp), [0x34u8; 64]);
+        let mut client = SshClient::new("newos", user_sk, Some(expected_fp), &[0x34u8; 64]);
         let mut s_buf = [0u8; 64];
         let mut c_buf = [0u8; 64];
 
@@ -1855,10 +2621,10 @@ mod tests {
 
         // Sending shell data before ShellOpen must emit zero wire bytes on both sides
         let s_tx_before = server.pending_tx().len();
-        assert_eq!(server.send_shell_output(b"hi"), Ok(()));
+        assert_eq!(server.send_shell_output(b"hi"), Ok(0));
         assert_eq!(server.pending_tx().len(), s_tx_before);
         let c_tx_before = client.pending_tx().len();
-        assert_eq!(client.send_shell_input(b"hi"), Ok(()));
+        assert_eq!(client.send_shell_input(b"hi"), Ok(0));
         assert_eq!(client.pending_tx().len(), c_tx_before);
     }
 
@@ -1872,7 +2638,7 @@ mod tests {
         let mut good_vault = MockVault::new(&good_pk);
         let good_fp = sha3_512(&good_vault.host_pk);
         let mut srv2 = SshServer::new();
-        let mut cli2 = SshClient::new("newos", good_signing_key, Some(good_fp), [0x78u8; 64]);
+        let mut cli2 = SshClient::new("newos", good_signing_key, Some(good_fp), &[0x78u8; 64]);
         let mut s_buf = [0u8; 64];
         let mut c_buf = [0u8; 64];
 
@@ -1945,7 +2711,7 @@ mod tests {
         seed.as_mut_slice().fill(0x42);
         let signing_key = SigningKey::<MlDsa87>::from_seed(&seed);
         let server = SshServer::new();
-        let client = SshClient::new("newos", signing_key, None, [0x5Au8; 64]);
+        let client = SshClient::new("newos", signing_key, None, &[0x5Au8; 64]);
 
         let s_dbg = format!("{server:?}");
         assert!(s_dbg.contains("SshServer"));
@@ -1965,7 +2731,7 @@ mod tests {
 
         // 30 ASCII bytes + a 3-byte UTF-8 char ('€' = 0xE2 0x82 0xAC) crosses byte 32.
         let long_utf8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa€tail";
-        let client = SshClient::new(long_utf8, signing_key, None, [0x11u8; 64]);
+        let client = SshClient::new(long_utf8, signing_key, None, &[0x11u8; 64]);
         let stored = core::str::from_utf8(&client.username[..client.username_len])
             .expect("truncated username must remain valid UTF-8");
         assert_eq!(stored, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");

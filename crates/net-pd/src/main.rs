@@ -14,7 +14,11 @@
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
+use core::sync::atomic::Ordering;
 use newos_abi::CapId;
+use newos_abi::dma::DmaPage;
+#[cfg(feature = "tcp")]
+use newos_abi::ring::StagedBytes;
 #[cfg(feature = "tcp")]
 use newos_abi::{SysError, net_ipc};
 #[cfg(all(feature = "tcp", feature = "ipv4", feature = "dns"))]
@@ -133,14 +137,37 @@ struct NetIpcRequest<'a> {
 fn pump_ring_tx<D: NetDevice>(
     stack: &mut NetStack<'_, D>,
     net_ssh_ring: Option<&newos_user_rt::SharedRingPair>,
-    ring_buf: &mut [u8; 256],
+    staged: &mut StagedBytes<256>,
 ) {
+    /// Upper bound on frames moved per pass, so a peer that keeps pushing cannot keep this
+    /// domain from polling the network stack and serving control requests.
+    const MAX_FRAMES_PER_PASS: usize = 16;
     // Drain outbound TCP payloads submitted by `ssh-pd` over the shared `SpscRing` (`b_to_a`).
-    if let Some(ring) = net_ssh_ring {
-        while let Some(n) = ring.b_to_a.try_pop_bytes(ring_buf) {
-            if n > 0 {
-                let _ = stack.send(&ring_buf[..n]);
+    let Some(ring) = net_ssh_ring else {
+        return;
+    };
+    if !stack.is_connected() {
+        // No connection to send on: whatever is staged or queued belongs to a connection
+        // that has ended and must not leak into the next one.
+        staged.clear();
+        let mut scratch = [0u8; 256];
+        for _ in 0..MAX_FRAMES_PER_PASS {
+            if ring.b_to_a.try_pop_bytes(&mut scratch).is_none() {
+                break;
             }
+        }
+        return;
+    }
+    for _ in 0..MAX_FRAMES_PER_PASS {
+        if staged.refill(|buf| ring.b_to_a.try_pop_bytes(buf).unwrap_or(0)) == 0 {
+            break;
+        }
+        // The socket may accept only part of the frame. Keep the rest staged and offer it
+        // again next pass instead of dropping it.
+        let sent = stack.send(staged.pending());
+        staged.consume(sent);
+        if !staged.is_empty() {
+            break;
         }
     }
 }
@@ -149,28 +176,27 @@ fn pump_ring_tx<D: NetDevice>(
 fn pump_ring_rx<D: NetDevice>(
     stack: &mut NetStack<'_, D>,
     net_ssh_ring: Option<&newos_user_rt::SharedRingPair>,
-    ring_buf: &mut [u8; 256],
+    staged: &mut StagedBytes<256>,
 ) {
     // Forward inbound TCP payloads into the shared `SpscRing` (`a_to_b`) and ring `ssh-pd`'s doorbell.
-    if let Some(ring) = net_ssh_ring
-        && stack.can_recv()
-    {
+    if let Some(ring) = net_ssh_ring {
+        if !stack.is_connected() && !stack.can_recv() {
+            staged.clear();
+        }
         let mut pushed_any = false;
         for _ in 0..4 {
-            if !stack.can_recv() {
+            // Bytes already taken from the socket stay staged until the ring accepts them;
+            // only then is more read from the socket.
+            if staged.refill(|buf| stack.recv(buf)) == 0 {
                 break;
             }
-            let n = stack.recv(ring_buf);
-            if n == 0 {
-                break;
-            }
-            if ring.a_to_b.try_push_bytes(&ring_buf[..n]) == Ok(n) {
+            if staged.flush_to_ring(&ring.a_to_b) {
                 pushed_any = true;
             } else {
                 break;
             }
         }
-        if pushed_any {
+        if pushed_any || !staged.is_empty() {
             let _ = newos_user_rt::notify_signal(CapId::BOOTSTRAP_SSH_NOTIF, SSH_RX_READY_BIT);
         }
     }
@@ -235,10 +261,11 @@ fn serve_net_loop<D: NetDevice + newos_net::IrqAckDevice>(
     )
     .is_ok();
 
-    let mut ring_buf = [0u8; 256];
+    let mut staged_tx = StagedBytes::<256>::new();
+    let mut staged_rx = StagedBytes::<256>::new();
 
     loop {
-        pump_ring_tx(&mut stack, net_ssh_ring, &mut ring_buf);
+        pump_ring_tx(&mut stack, net_ssh_ring, &mut staged_tx);
 
         let now_ms = clock.now_millis();
         match stack.poll(now_ms) {
@@ -263,7 +290,7 @@ fn serve_net_loop<D: NetDevice + newos_net::IrqAckDevice>(
             TcpEvent::None => {}
         }
 
-        pump_ring_rx(&mut stack, net_ssh_ring, &mut ring_buf);
+        pump_ring_rx(&mut stack, net_ssh_ring, &mut staged_rx);
 
         let cur_ip = stack.config().ip;
         if cur_ip != last_ip {
@@ -503,7 +530,13 @@ fn read_cycles_or_zero() -> u64 {
 }
 
 #[cfg(feature = "tcp")]
-fn start_tcp_server(nic: NicKind, freq_hz: u64, out: &mut IpcLogConsole<256>) -> ! {
+#[cfg_attr(not(feature = "driver-gem"), allow(unused_variables))]
+fn start_tcp_server(
+    nic: NicKind,
+    ring_page: Option<&'static DmaPage>,
+    freq_hz: u64,
+    out: &mut IpcLogConsole<256>,
+) -> ! {
     let cycles_per_ms = (freq_hz / 1_000).max(1);
     let mut clock = CycleClock::new(read_cycles_or_zero as fn() -> u64, cycles_per_ms);
     let mac = nic.mac();
@@ -549,8 +582,23 @@ fn start_tcp_server(nic: NicKind, freq_hz: u64, out: &mut IpcLogConsole<256>) ->
             }
         },
         #[cfg(feature = "driver-gem")]
-        NicKind::CadenceGem(g) => match GemNetDevice::init(CapNetTransport, g, &GEM_DMA) {
+        // With the non-cacheable page the descriptor rings need no cache maintenance; without
+        // it the driver falls back to cacheable rings and explicit cleaning.
+        NicKind::CadenceGem(g) => match ring_page.map_or_else(
+            || GemNetDevice::init(CapNetTransport, g, &GEM_DMA),
+            |page| GemNetDevice::init_coherent(CapNetTransport, g, &GEM_DMA, page),
+        ) {
             Ok(dev) => {
+                // Follow the speed the PHY negotiated. This runs once: a link that comes up
+                // later, or renegotiates, keeps the 1 Gbit/s full-duplex default.
+                if let Ok(Some(mode)) = dev.sync_link_mode(newos_net::gem::RPI5_PHY_ADDR) {
+                    let _ = writeln!(
+                        out,
+                        "[net-pd] link {} Mbit/s, full duplex: {}",
+                        mode.speed_mbps, mode.full_duplex
+                    );
+                    out.flush();
+                }
                 // On real Raspberry Pi 5 hardware, start unconfigured (0.0.0.0) until DHCPv4
                 // leases an address — never fall back to QEMU's 10.0.2.15/24 on a real LAN.
                 let rpi5_init_cfg = NetConfig {
@@ -586,18 +634,34 @@ newos_user_rt::entry!(main);
 fn main() -> ! {
     let mut out = IpcLogConsole::<256>::new(CapId::BOOTSTRAP_LOG_EP);
 
-    if let Ok(iova) = newos_user_rt::dma_map(
+    // One non-cacheable page for the NIC's descriptor rings. It is mapped and checked on
+    // every board; only the GEM driver places its rings there.
+    let ring_page = match newos_user_rt::dma_map_page(
         CapId::BOOTSTRAP_IOSPACE,
         CapId::BOOTSTRAP_NET_DMA_RING,
-        newos_abi::DMA_FLAG_NON_CACHEABLE,
         NET_DMA_RING_VADDR,
     ) {
-        let _ = writeln!(
-            out,
-            "[net-pd] IoSpace Normal-NC DMA ring pinned (iova={iova:#x})"
-        );
-        out.flush();
-    }
+        Ok(page) => {
+            // Write and read back the last word: the rings never reach it.
+            const PROBE: u32 = 0x5EED_D0A1;
+            let last = &page.0[newos_abi::dma::DMA_PAGE_WORDS - 1];
+            last.store(PROBE, Ordering::Release);
+            let ok = last.load(Ordering::Acquire) == PROBE;
+            last.store(0, Ordering::Release);
+            if ok {
+                let _ = writeln!(out, "[net-pd] DMA ring page ready (non-cacheable)");
+            } else {
+                let _ = writeln!(out, "[net-pd] DMA ring page read-back mismatch");
+            }
+            out.flush();
+            ok.then_some(page)
+        }
+        Err(e) => {
+            let _ = writeln!(out, "[net-pd] DMA ring page unavailable: {e}");
+            out.flush();
+            None
+        }
+    };
 
     let Some(nic) =
         newos_net::probe_nic(|off| newos_user_rt::mmio_read32(CapId::BOOTSTRAP_NET_MMIO, off))
@@ -612,6 +676,7 @@ fn main() -> ! {
 
     #[cfg(not(feature = "tcp"))]
     {
+        let _ = ring_page;
         let _ = writeln!(
             out,
             "[net-pd] online ({}, ipv4={}, ipv6={}, tcp=false; no TCP listener started)",
@@ -628,12 +693,13 @@ fn main() -> ! {
     #[cfg(feature = "tcp")]
     {
         let freq_hz = newos_user_rt::timer_freq_hz();
-        start_tcp_server(nic, freq_hz, &mut out)
+        start_tcp_server(nic, ring_page, freq_hz, &mut out)
     }
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     let _ = newos_user_rt::ipc_log_write(CapId::BOOTSTRAP_LOG_EP, "[net-pd] PANIC in EL0\n");
-    newos_user_rt::thread_exit()
+    // Fault rather than exit: only a fault is reported to the supervisor for respawn.
+    newos_user_rt::trigger_user_fault()
 }

@@ -11,7 +11,9 @@ pub mod cspace;
 #[cfg(feature = "userspace")]
 pub mod elf;
 pub mod ipc;
+pub mod layout;
 pub mod memory;
+pub mod reply;
 pub mod sched;
 
 pub use ipc::{IpcMessage, IpcStats, KernelIpcState};
@@ -490,6 +492,7 @@ fn spawn_isolated_domain<P: HalPlatform>(
 /// - [`SysError::SlotOccupied`] if the stack guard page is already mapped.
 /// - [`SysError::OutOfMemory`] if `untyped` cannot supply frames or page tables.
 #[cfg(feature = "userspace")]
+#[allow(clippy::too_many_lines)] // Map, copy, relocate and protect, in that order.
 pub fn load_elf64_into_vspace<V: VSpaceMapper>(
     vspace: &mut V,
     elf_bytes: &[u8],
@@ -569,6 +572,26 @@ pub fn load_elf64_into_vspace<V: VSpaceMapper>(
             let relocated = parsed.load_base.wrapping_add_signed(reloc.addend);
             vspace.write_frame_bytes(&frame, page_off, &relocated.to_le_bytes())
         })?;
+    }
+
+    // With relocations applied, the image's RELRO pages (relocated pointer tables, the GOT,
+    // the dynamic section) never need writing again: remap them read-only so a memory-safety
+    // bug in the domain cannot redirect them.
+    if let Some((first, end)) = parsed.relro_page_range() {
+        let read_only = PageFlags::new(
+            PageAccess::ReadOnly,
+            PagePrivilege::User,
+            PageCachePolicy::NormalCacheable,
+        );
+        let mut page = first;
+        while page < end {
+            let virt = VirtAddr::new_page_aligned(page)?;
+            let frame = vspace.unmap_4k(virt)?;
+            vspace.map_4k(virt, frame, read_only, untyped)?;
+            page = page
+                .checked_add(PAGE_SIZE)
+                .ok_or(SysError::InvalidArgument)?;
+        }
     }
 
     // Map EL0 data stack (USER | RW | UXN/PXN) with ASLR slide and an unmapped 4 KiB guard page

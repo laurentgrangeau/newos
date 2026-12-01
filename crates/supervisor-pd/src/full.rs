@@ -6,7 +6,7 @@ use core::fmt::Write;
 #[cfg(feature = "net")]
 use newos_abi::net_ipc;
 use newos_abi::ring::SpscRing;
-use newos_abi::{CapId, ShutdownStatus, SysError};
+use newos_abi::{CapId, ShutdownStatus, SysError, worker_ipc};
 #[cfg(all(feature = "net", feature = "ipv4"))]
 use newos_net::{GemDma, MmioDmaTransport, VirtioNetDma};
 #[cfg(feature = "net")]
@@ -540,8 +540,8 @@ extern "C" fn supervisor_recover() -> ! {
                 );
                 out.flush();
                 let _ = newos_user_rt::set_fault_handler(supervisor_recover);
-                run_root_supervisor(&mut out)
-            } else if bits == (1 << 6) {
+                run_root_supervisor(&mut out, bits)
+            } else if bits == newos_abi::supervisor_notif::SUPERVISOR_SELF_FAULT_BIT {
                 let _ = writeln!(
                     out,
                     "[supervisor-pd] EL0 fault isolation & supervisor recovery: OK (fault_bits={bits:#x})"
@@ -610,23 +610,39 @@ impl newos_wdt::WdtTransport for CapWdtTransport {
     }
 }
 
-const MAX_ROLES: usize = 6;
-const MAX_RESTARTS_IN_WINDOW: u32 = 5;
+use newos_abi::supervision::{MAX_RESTARTS_IN_WINDOW, RestartDecision, RestartPolicy};
 
 struct RestartTracker {
-    restart_counts: [u32; MAX_ROLES],
-    backoff_ms: [u64; MAX_ROLES],
-    window_start_cycles: [u64; MAX_ROLES],
-    window_ticks: u64,
+    policy: RestartPolicy,
 }
 
 impl RestartTracker {
-    const fn new(window_ticks: u64) -> Self {
+    const fn new(window_ticks: u64, cooldown_ticks: u64) -> Self {
         Self {
-            restart_counts: [0u32; MAX_ROLES],
-            backoff_ms: [10u64; MAX_ROLES],
-            window_start_cycles: [0u64; MAX_ROLES],
-            window_ticks,
+            policy: RestartPolicy::new(window_ticks, cooldown_ticks),
+        }
+    }
+
+    fn respawn(role: newos_abi::DomainRoleId, why: &str, out: &mut BufferedConsole<1024>) {
+        match newos_user_rt::domain_respawn(role) {
+            Ok(new_pd_id) => {
+                let _ = writeln!(
+                    out,
+                    "[supervisor-pd] respawned {role:?} as pd={new_pd_id} ({why})"
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(out, "[supervisor-pd] respawn failed for {role:?}: {e:?}");
+            }
+        }
+        out.flush();
+    }
+
+    /// Give every role whose circuit breaker has cooled down one probe restart.
+    fn retry_tripped(&mut self, out: &mut BufferedConsole<1024>) {
+        let now = newos_user_rt::read_cycles().unwrap_or(0);
+        while let Some(role) = self.policy.take_due_probe(now) {
+            Self::respawn(role, "circuit-breaker probe", out);
         }
     }
 
@@ -649,36 +665,31 @@ impl RestartTracker {
         if !is_permanent {
             return;
         }
-        let idx = (role as usize).min(MAX_ROLES - 1);
         let now = newos_user_rt::read_cycles().unwrap_or(0);
-        if now.saturating_sub(self.window_start_cycles[idx]) > self.window_ticks {
-            self.window_start_cycles[idx] = now;
-            self.restart_counts[idx] = 0;
-            self.backoff_ms[idx] = 10;
-        }
-        if self.restart_counts[idx] >= MAX_RESTARTS_IN_WINDOW {
-            let _ = writeln!(
-                out,
-                "[supervisor] circuit-breaker tripped for {role:?} (>= {MAX_RESTARTS_IN_WINDOW} crashes/10s)"
-            );
-            out.flush();
-            return;
-        }
-        let delay = self.backoff_ms[idx];
-        let _ = newos_user_rt::sleep_ms(delay);
-        self.backoff_ms[idx] = (delay.saturating_mul(2)).min(1_000);
-        self.restart_counts[idx] += 1;
-        match newos_user_rt::domain_respawn(role) {
-            Ok(new_pd_id) => {
+        match self.policy.on_fault(role, now) {
+            RestartDecision::Tripped => {
                 let _ = writeln!(
                     out,
-                    "[supervisor-pd] respawned {role:?} as pd={new_pd_id} (backoff={delay}ms)"
+                    "[supervisor] circuit-breaker open for {role:?} (>= {MAX_RESTARTS_IN_WINDOW} crashes/10s); will probe after cooldown"
                 );
                 out.flush();
             }
-            Err(e) => {
-                let _ = writeln!(out, "[supervisor-pd] respawn failed for {role:?}: {e:?}");
-                out.flush();
+            RestartDecision::Respawn { delay_ms } => {
+                let _ = newos_user_rt::sleep_ms(delay_ms);
+                Self::respawn(role, "after backoff", out);
+            }
+        }
+    }
+
+    /// Act on a set of bits read from `BOOTSTRAP_FAULT_NOTIF`: a shutdown request ends the
+    /// system, and each per-domain fault bit is handled in turn.
+    fn handle_notification_bits(&mut self, bits: u64, out: &mut BufferedConsole<1024>) {
+        if let Some(status) = newos_abi::supervisor_notif::decode_shutdown(bits) {
+            newos_user_rt::exit(status);
+        }
+        for pd_id in 1..8usize {
+            if (bits & (1u64 << pd_id)) != 0 {
+                self.handle_pd_fault(pd_id, out);
             }
         }
     }
@@ -690,7 +701,11 @@ impl RestartTracker {
 /// provisioned and `wdt` feature is enabled, pets it every 2,000 ms, and listens on
 /// `BOOTSTRAP_FAULT_NOTIF` via `NotifyWait` to inspect and respawn crashed permanent protection domains
 /// (`Shell`, `Net`, `Key`, `Ssh`) with exponential backoff and restart-intensity limits.
-fn run_root_supervisor(out: &mut BufferedConsole<1024>) -> ! {
+///
+/// `pending_bits` are notification bits the caller already consumed (the supervisor's own
+/// fault recovery polls the notification before re-entering) and are handled first, so a
+/// child fault or shutdown request that arrived at the same time is not lost.
+fn run_root_supervisor(out: &mut BufferedConsole<1024>, pending_bits: u64) -> ! {
     #[cfg(feature = "wdt")]
     let wdt = {
         let mut candidate = newos_wdt::Bcm2712Watchdog::new(CapWdtTransport);
@@ -707,7 +722,9 @@ fn run_root_supervisor(out: &mut BufferedConsole<1024>) -> ! {
     };
 
     let freq = newos_user_rt::timer_freq_hz().max(1);
-    let mut tracker = RestartTracker::new(freq.saturating_mul(10)); // 10 s intensity window
+    // 10 s intensity window; an open circuit breaker is probed after 30 s.
+    let mut tracker = RestartTracker::new(freq.saturating_mul(10), freq.saturating_mul(30));
+    tracker.handle_notification_bits(pending_bits, out);
 
     loop {
         match newos_user_rt::notify_wait(
@@ -720,17 +737,10 @@ fn run_root_supervisor(out: &mut BufferedConsole<1024>) -> ! {
                 if let Some(ref armed_wdt) = wdt {
                     let _ = armed_wdt.pet();
                 }
-                if bits == 0 {
-                    continue;
-                }
-                if let Some(status) = newos_abi::supervisor_notif::decode_shutdown(bits) {
-                    newos_user_rt::exit(status);
-                }
-                for pd_id in 1..8usize {
-                    if (bits & (1u64 << pd_id)) != 0 {
-                        tracker.handle_pd_fault(pd_id, out);
-                    }
-                }
+                // Runs on every wake-up, including the 2 s timeout, so a tripped role is
+                // retried even when no further fault ever arrives.
+                tracker.retry_tripped(out);
+                tracker.handle_notification_bits(bits, out);
             }
             Err(_) => {
                 let _ = newos_user_rt::sleep_ms(50);
@@ -1199,6 +1209,7 @@ fn run_phase2_worker_chaos_selftest(
     log_rx: &mut IpcLogAssembler<256>,
     out: &mut BufferedConsole<1024>,
 ) {
+    const MAX_CYCLES: usize = 6;
     // Phase 2 Chaos Respawn & Zero-Leak Reclamation self-test:
     // First confirm no child protection domain faulted unexpectedly during boot (e.g., stack overflow).
     let pre_phase2_faults = newos_user_rt::notify_poll(CapId::BOOTSTRAP_FAULT_NOTIF).unwrap_or(0)
@@ -1211,25 +1222,36 @@ fn run_phase2_worker_chaos_selftest(
         out.flush();
         newos_user_rt::exit(ShutdownStatus::Failed);
     }
-    // Deliberately crash `worker` twice via `udf #0` (`0xDEAD_C0DE`), verify fault notification +
+    // Deliberately crash `worker` at least twice via `udf #0` (`0xDEAD_C0DE`), verify fault notification +
     // `DomainGetFaultInfo`, verify `DomainRespawn` restores IPC service, and prove exact 0-frame leak.
-    let mut rem_after_cycle = [0u64; 2];
-    for (cycle, rem_slot) in rem_after_cycle.iter_mut().enumerate() {
-        *rem_slot = run_phase2_worker_cycle(cycle, log_rx, out);
+    //
+    // Other domains may still be starting and taking frames of their own while this runs, so
+    // one unequal pair of readings proves nothing. A leak costs frames on every cycle and so
+    // never gives two equal readings in a row; a neighbour's one-off allocation stops
+    // disturbing the readings once it has happened. The test repeats until two consecutive
+    // cycles agree and fails if none do within `MAX_CYCLES`.
+    let mut readings = [0u64; MAX_CYCLES];
+    let mut taken = 0usize;
+    let mut stable = false;
+    while taken < MAX_CYCLES && !stable {
+        let remaining = run_phase2_worker_cycle(taken, log_rx, out);
+        stable = taken > 0 && readings[taken - 1] == remaining;
+        readings[taken] = remaining;
+        taken += 1;
     }
-    if rem_after_cycle[0] != rem_after_cycle[1] {
+    if !stable {
         let _ = writeln!(
             out,
-            "[supervisor-pd] FAIL: Phase 2 frame leak across respawn cycles ({} != {})",
-            rem_after_cycle[0], rem_after_cycle[1]
+            "[supervisor-pd] FAIL: Phase 2 frame leak across respawn cycles ({:?})",
+            &readings[..taken]
         );
         out.flush();
         newos_user_rt::exit(ShutdownStatus::Failed);
     }
     let _ = writeln!(
         out,
-        "[supervisor-pd] Phase 2 chaos respawn & zero-leak reclamation (2 cycles, remaining_frames={}): OK",
-        rem_after_cycle[1]
+        "[supervisor-pd] Phase 2 chaos respawn & zero-leak reclamation ({taken} cycles, remaining_frames={}): OK",
+        readings[taken - 1]
     );
 }
 
@@ -1248,6 +1270,468 @@ fn verify_respawned_net_pd(out: &mut BufferedConsole<1024>) {
     );
     out.flush();
     newos_user_rt::exit(ShutdownStatus::Failed);
+}
+
+fn selftest_fail(out: &mut BufferedConsole<1024>, what: &str) -> ! {
+    let _ = writeln!(out, "[supervisor-pd] FAIL: {what}");
+    out.flush();
+    newos_user_rt::exit(ShutdownStatus::Failed)
+}
+
+/// Wait until `word` arrives on `BOOTSTRAP_LOG_EP` from the worker, forwarding any log chunks
+/// from other domains that arrive in the meantime. Returns `false` on timeout.
+fn wait_worker_log_ep_word(
+    word: u64,
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) -> bool {
+    let mut line_buf = [0u8; 256];
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_recv(CapId::BOOTSTRAP_LOG_EP) {
+            Ok((badge, payload)) => {
+                let from_worker = newos_abi::role_badge::decode_log_role(badge)
+                    == newos_abi::role_badge::ROLE_WORKER;
+                if from_worker && payload == word {
+                    return true;
+                }
+                if let Some((line_badge, n)) = log_rx.push_chunk(badge, payload, &mut line_buf)
+                    && let Ok(line) = core::str::from_utf8(&line_buf[..n])
+                {
+                    let role = newos_abi::role_badge::decode_log_role(line_badge);
+                    let pd_id = newos_abi::role_badge::decode_log_pd_id(line_badge);
+                    let role_name = newos_abi::role_badge::role_name(role);
+                    let _ = writeln!(out, "[{role_name} pd={pd_id}] {line}");
+                    out.flush();
+                }
+            }
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Ask the worker to make an `IpcCall` on `BOOTSTRAP_LOG_EP`. The command is a plain send, so
+/// the supervisor is not itself blocked waiting on the worker while the worker calls it.
+fn trigger_worker_call(out: &mut BufferedConsole<1024>) {
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_send(CapId::BOOTSTRAP_EP, worker_ipc::CMD_CALL_SUPERVISOR) {
+            Ok(()) => return,
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => break,
+        }
+    }
+    selftest_fail(out, "Phase 2d could not deliver the call command to worker");
+}
+
+/// Answer the worker's pending call with `value` and wait for the worker to confirm that its
+/// call returned.
+fn reply_to_worker_call(
+    value: u64,
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    match newos_user_rt::ipc_reply_recv(CapId::BOOTSTRAP_LOG_EP, value, true) {
+        Ok((_, worker_ipc::CALL_DONE_WORD)) => return,
+        Ok(_) | Err(SysError::WouldBlock) => {}
+        Err(_) => selftest_fail(out, "Phase 2d reply to worker call was rejected"),
+    }
+    if !wait_worker_log_ep_word(worker_ipc::CALL_DONE_WORD, log_rx, out) {
+        selftest_fail(out, "Phase 2d worker call did not return after the reply");
+    }
+}
+
+/// Ask the worker what its last call returned.
+fn query_worker_call_result(out: &mut BufferedConsole<1024>) -> u64 {
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, worker_ipc::CMD_QUERY_CALL_RESULT) {
+            Ok((_, value)) => return value,
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => break,
+        }
+    }
+    selftest_fail(out, "Phase 2d could not query the worker's call result");
+}
+
+fn run_phase2d_reply_right_selftest(
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    // Phase 2d Reply-Right Negative Self-Test:
+    //
+    // 1. A call picked up with plain `IpcRecv` can still be answered.
+    // 2. A reply withheld from a caller that is then destroyed must not be delivered to the
+    //    new domain spawned into the same slot, even though that domain is itself blocked
+    //    waiting for a reply on the same endpoint.
+    const FIRST_REPLY: u64 = 0x600D_0000_0000_000A;
+    const STALE_REPLY: u64 = 0x57A1_E000_0000_0000;
+    const FRESH_REPLY: u64 = 0x600D_0000_0000_000B;
+
+    // Part 1.
+    trigger_worker_call(out);
+    if !wait_worker_log_ep_word(worker_ipc::CALL_WORD, log_rx, out) {
+        selftest_fail(out, "Phase 2d worker call never arrived (part 1)");
+    }
+    reply_to_worker_call(FIRST_REPLY, log_rx, out);
+    if query_worker_call_result(out) != FIRST_REPLY {
+        selftest_fail(
+            out,
+            "Phase 2d call received with IpcRecv did not get its reply",
+        );
+    }
+
+    // Part 2: take the old worker's call and withhold the reply...
+    trigger_worker_call(out);
+    if !wait_worker_log_ep_word(worker_ipc::CALL_WORD, log_rx, out) {
+        selftest_fail(out, "Phase 2d worker call never arrived (part 2)");
+    }
+    // ...destroy it while it is blocked on that call, and respawn a new worker.
+    if destroy_domain_retry(CapId::BOOTSTRAP_WORKER_THREAD).is_err() {
+        selftest_fail(out, "Phase 2d DomainDestroy(Worker)");
+    }
+    if newos_user_rt::domain_respawn(newos_abi::DomainRoleId::Worker).is_err() {
+        selftest_fail(out, "Phase 2d DomainRespawn(Worker)");
+    }
+    drain_worker_boot_log(log_rx, out);
+    // The new worker makes its own call and blocks waiting for the reply.
+    trigger_worker_call(out);
+    let _ = newos_user_rt::sleep_ms(50);
+    // Now try to deliver the reply that was withheld from the old worker. The kernel must
+    // drop it. The receive half may hand over the new worker's call straight away.
+    let new_call_received = matches!(
+        newos_user_rt::ipc_reply_recv(CapId::BOOTSTRAP_LOG_EP, STALE_REPLY, true),
+        Ok((_, worker_ipc::CALL_WORD))
+    );
+    if !new_call_received && !wait_worker_log_ep_word(worker_ipc::CALL_WORD, log_rx, out) {
+        selftest_fail(
+            out,
+            "Phase 2d new worker's call never arrived: it was woken by a stale reply",
+        );
+    }
+    reply_to_worker_call(FRESH_REPLY, log_rx, out);
+    let got = query_worker_call_result(out);
+    if got != FRESH_REPLY {
+        let _ = writeln!(
+            out,
+            "[supervisor-pd] FAIL: Phase 2d respawned worker received {got:#x}, expected {FRESH_REPLY:#x} (stale reply is {STALE_REPLY:#x})"
+        );
+        out.flush();
+        newos_user_rt::exit(ShutdownStatus::Failed);
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2d reply rights (IpcRecv reply, stale reply after respawn dropped): OK"
+    );
+    out.flush();
+}
+
+fn run_phase2e_panic_respawn_selftest(
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    const PROBE: u64 = 0xBEEF_2E00;
+    // Phase 2e Panic Reporting Self-Test: a Rust panic in a protection domain must reach the
+    // supervisor as a fault (with a fault record), not disappear as a silent exit, because
+    // the fault notification is the only thing that triggers a respawn.
+    let mut delivered = false;
+    for _ in 0..2_000usize {
+        match newos_user_rt::ipc_send(CapId::BOOTSTRAP_EP, worker_ipc::CMD_PANIC) {
+            Ok(()) => {
+                delivered = true;
+                break;
+            }
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::sleep_ms(1);
+            }
+            Err(_) => break,
+        }
+    }
+    if !delivered {
+        selftest_fail(
+            out,
+            "Phase 2e could not deliver the panic command to worker",
+        );
+    }
+    let fault_bits = match newos_user_rt::notify_wait(
+        CapId::BOOTSTRAP_FAULT_NOTIF,
+        newos_abi::supervisor_notif::FAULT_PD_MASK,
+        2_000_000_000,
+    ) {
+        Ok((bits, false)) if bits != 0 => bits,
+        _ => selftest_fail(
+            out,
+            "Phase 2e no fault notification after a panic in worker (panic was not reported)",
+        ),
+    };
+    let worker_pd = fault_bits.trailing_zeros() as usize;
+    match newos_user_rt::domain_get_fault_info(worker_pd) {
+        Ok((newos_abi::DomainRoleId::Worker, _esr, _elr)) => {}
+        _ => selftest_fail(out, "Phase 2e fault record missing or not for Worker"),
+    }
+    if newos_user_rt::domain_respawn(newos_abi::DomainRoleId::Worker).is_err() {
+        selftest_fail(out, "Phase 2e DomainRespawn(Worker)");
+    }
+    drain_worker_boot_log(log_rx, out);
+    if newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, PROBE) != Ok((0x5E14, PROBE + 1)) {
+        selftest_fail(out, "Phase 2e respawned worker IPC check");
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2e panic reported as fault and worker respawned: OK"
+    );
+    out.flush();
+}
+
+fn run_phase2f_phys_addr_selftest(out: &mut BufferedConsole<1024>) {
+    // Phase 2f Physical Address Self-Test: the kernel gives out a physical address only to
+    // a caller that presents an `IoSpace`, never on the strength of a `VSpace` alone.
+    static PROBE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    for not_an_iospace in [
+        CapId::BOOTSTRAP_EP,
+        CapId::BOOTSTRAP_VSPACE,
+        CapId::BOOTSTRAP_NOTIF,
+    ] {
+        if newos_user_rt::virt_to_phys_with_cap(CapId::BOOTSTRAP_VSPACE, not_an_iospace, &PROBE)
+            .is_ok()
+        {
+            selftest_fail(out, "Phase 2f physical address given without an IoSpace");
+        }
+    }
+    let first = newos_user_rt::virt_to_phys(&PROBE);
+    let second = newos_user_rt::virt_to_phys(&PROBE);
+    match (first, second) {
+        (Ok(a), Ok(b)) if a == b && a != 0 => {}
+        _ => selftest_fail(out, "Phase 2f physical address with an IoSpace"),
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2f physical address needs an IoSpace: OK"
+    );
+    out.flush();
+}
+
+fn run_phase2g_stale_thread_cap_selftest(
+    log_rx: &mut IpcLogAssembler<256>,
+    out: &mut BufferedConsole<1024>,
+) {
+    const PROBE: u64 = 0xBEEF_2600;
+    // Phase 2g Stale Thread Capability Self-Test: a `Thread` capability names one domain
+    // instance. After that domain is destroyed and a new one takes its slot, an old copy of
+    // the capability must not control the newcomer.
+    let Ok(stale) = newos_user_rt::cap_copy(CapId::BOOTSTRAP_WORKER_THREAD, None) else {
+        selftest_fail(out, "Phase 2g could not copy the worker Thread capability");
+    };
+    if newos_user_rt::set_priority(stale, 100).is_err() {
+        selftest_fail(out, "Phase 2g copy does not control the live worker");
+    }
+    if destroy_domain_retry(CapId::BOOTSTRAP_WORKER_THREAD).is_err() {
+        selftest_fail(out, "Phase 2g DomainDestroy(Worker)");
+    }
+    if newos_user_rt::domain_respawn(newos_abi::DomainRoleId::Worker).is_err() {
+        selftest_fail(out, "Phase 2g DomainRespawn(Worker)");
+    }
+    drain_worker_boot_log(log_rx, out);
+    if newos_user_rt::set_priority(stale, 1).is_ok() {
+        selftest_fail(
+            out,
+            "Phase 2g stale Thread capability changed the new worker's priority",
+        );
+    }
+    if newos_user_rt::domain_destroy(stale).is_ok() {
+        selftest_fail(
+            out,
+            "Phase 2g stale Thread capability destroyed the new worker",
+        );
+    }
+    if newos_user_rt::ipc_call(CapId::BOOTSTRAP_EP, PROBE) != Ok((0x5E14, PROBE + 1)) {
+        selftest_fail(
+            out,
+            "Phase 2g new worker does not answer after stale-capability use",
+        );
+    }
+    let _ = newos_user_rt::cap_delete(stale);
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2g stale Thread capability cannot control a respawned domain: OK"
+    );
+    out.flush();
+}
+
+fn run_phase2h_pinned_frame_selftest(out: &mut BufferedConsole<1024>) {
+    // Phase 2h Pinned Frame Self-Test: a frame whose address was given to a device must not
+    // go back to the free pool when its capability is deleted, or the device would keep
+    // writing into memory that now belongs to something else.
+    let remaining = |out: &mut BufferedConsole<1024>| match newos_user_rt::mem_stats() {
+        Ok((frames, _)) => frames,
+        Err(_) => selftest_fail(out, "Phase 2h MemStats"),
+    };
+    let retype = |out: &mut BufferedConsole<1024>| {
+        newos_user_rt::untyped_retype(CapId::BOOTSTRAP_UNTYPED, newos_abi::ObjectType::Frame, None)
+            .unwrap_or_else(|_| selftest_fail(out, "Phase 2h UntypedRetype(Frame)"))
+    };
+
+    // Control: an unpinned frame comes back when its only capability is deleted.
+    let before = remaining(out);
+    let plain = retype(out);
+    if remaining(out) != before - 1 {
+        selftest_fail(
+            out,
+            "Phase 2h retyping a frame did not take one from the pool",
+        );
+    }
+    if newos_user_rt::cap_delete(plain).is_err() || remaining(out) != before {
+        selftest_fail(out, "Phase 2h an unpinned frame was not returned on delete");
+    }
+
+    // A pinned frame does not. It stays out of the pool for good: with its capability gone
+    // nothing can unpin it, which is the price of the test (one 4 KiB frame).
+    let pinned = retype(out);
+    if newos_user_rt::dma_map(CapId::BOOTSTRAP_IOSPACE, pinned, 0, 0).is_err() {
+        selftest_fail(out, "Phase 2h DmaMap of a retyped frame");
+    }
+    if newos_user_rt::cap_delete(pinned).is_err() {
+        selftest_fail(out, "Phase 2h CapDelete of a pinned frame");
+    }
+    if remaining(out) != before - 1 {
+        selftest_fail(
+            out,
+            "Phase 2h a frame pinned for DMA was returned to the free pool",
+        );
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2h frame pinned for DMA is not reclaimed on delete: OK"
+    );
+    out.flush();
+}
+
+fn run_phase2i_capability_authority_selftest(out: &mut BufferedConsole<1024>) {
+    // Phase 2i Capability Authority Negative Self-Test, through the real system call path:
+    // a derived capability never carries more than it was given, a badge cannot be changed,
+    // revoked and deleted capabilities stop working, and a page cannot be writable and
+    // executable at once.
+    use newos_abi::Rights;
+    use newos_user_rt::{cap_delete, cap_mint, cap_revoke, notify_signal};
+
+    // Two bits of the general notification that nothing else uses.
+    const SIGNAL_BIT: u64 = 1 << 50;
+    const BADGE_BIT: u64 = 1 << 51;
+    const TEST_BITS: u64 = SIGNAL_BIT | BADGE_BIT;
+    const SOURCE: CapId = CapId::BOOTSTRAP_NOTIF;
+    // Collect (and clear) the test bits through `cap`, leaving all other bits alone.
+    let take = |cap: CapId| newos_user_rt::notify_wait(cap, TEST_BITS, 1_000_000).map(|r| r.0);
+    let _ = take(SOURCE);
+
+    // 1. Rights are attenuated: a read-only copy can read but cannot signal.
+    let Ok(read_only) = cap_mint(SOURCE, None, Rights::READ, None) else {
+        selftest_fail(out, "Phase 2i could not mint a read-only capability");
+    };
+    if notify_signal(read_only, SIGNAL_BIT) != Err(SysError::InsufficientRights) {
+        selftest_fail(out, "Phase 2i a read-only capability was allowed to signal");
+    }
+    if take(SOURCE) != Ok(0) {
+        selftest_fail(out, "Phase 2i a refused signal was delivered anyway");
+    }
+
+    // 2. Rights cannot be regained: without GRANT nothing can be derived at all, and with
+    //    GRANT a request for every right still yields only what the parent has.
+    if cap_mint(read_only, None, Rights::ALL, None) != Err(SysError::InsufficientRights) {
+        selftest_fail(out, "Phase 2i a capability without GRANT was derived from");
+    }
+    let no_revoke = Rights::READ.union(Rights::WRITE).union(Rights::GRANT);
+    let Ok(parent) = cap_mint(SOURCE, None, no_revoke, None) else {
+        selftest_fail(out, "Phase 2i could not mint the parent capability");
+    };
+    let Ok(child) = cap_mint(parent, None, Rights::ALL, None) else {
+        selftest_fail(out, "Phase 2i could not mint the child capability");
+    };
+    if cap_revoke(child) != Err(SysError::InsufficientRights) {
+        selftest_fail(
+            out,
+            "Phase 2i a child gained a right its parent does not have",
+        );
+    }
+    if notify_signal(child, SIGNAL_BIT).is_err() || take(read_only) != Ok(SIGNAL_BIT) {
+        selftest_fail(
+            out,
+            "Phase 2i attenuated capabilities lost the rights they do have",
+        );
+    }
+
+    // 3. A badge is fixed once set, and overrides whatever the holder tries to send.
+    let Ok(badged) = cap_mint(SOURCE, None, Rights::ALL, Some(BADGE_BIT)) else {
+        selftest_fail(out, "Phase 2i could not mint a badged capability");
+    };
+    if cap_mint(badged, None, Rights::ALL, Some(SIGNAL_BIT)) != Err(SysError::InsufficientRights)
+        || cap_mint(SOURCE, None, Rights::ALL, Some(0)) != Err(SysError::InvalidArgument)
+    {
+        selftest_fail(out, "Phase 2i a badge could be replaced or set to zero");
+    }
+    if notify_signal(badged, SIGNAL_BIT).is_err() || take(SOURCE) != Ok(BADGE_BIT) {
+        selftest_fail(
+            out,
+            "Phase 2i a badged capability sent something other than its badge",
+        );
+    }
+
+    // 4. Revoking removes every descendant and leaves the revoked capability itself usable.
+    let Ok(grandchild) = cap_mint(badged, None, Rights::READ.union(Rights::WRITE), None) else {
+        selftest_fail(out, "Phase 2i could not mint under the badged capability");
+    };
+    if !matches!(cap_revoke(badged), Ok(n) if n >= 1) {
+        selftest_fail(out, "Phase 2i CapRevoke removed nothing");
+    }
+    if notify_signal(grandchild, SIGNAL_BIT) != Err(SysError::InvalidCapability) {
+        selftest_fail(out, "Phase 2i a revoked capability still works");
+    }
+    if notify_signal(badged, SIGNAL_BIT).is_err() || take(SOURCE) != Ok(BADGE_BIT) {
+        selftest_fail(
+            out,
+            "Phase 2i CapRevoke damaged the capability it was called on",
+        );
+    }
+    if notify_signal(child, SIGNAL_BIT).is_err() || take(SOURCE) != Ok(SIGNAL_BIT) {
+        selftest_fail(out, "Phase 2i CapRevoke removed an unrelated capability");
+    }
+
+    // 5. A deleted capability is dead, and stays dead.
+    if cap_delete(badged).is_err()
+        || notify_signal(badged, SIGNAL_BIT) != Err(SysError::InvalidCapability)
+        || cap_delete(badged) != Err(SysError::InvalidCapability)
+    {
+        selftest_fail(
+            out,
+            "Phase 2i a deleted capability still works or deleted twice",
+        );
+    }
+
+    // 6. A capability of the wrong kind is refused, and so is a writable+executable page.
+    if notify_signal(CapId::BOOTSTRAP_EP, SIGNAL_BIT) != Err(SysError::InvalidArgument) {
+        selftest_fail(out, "Phase 2i an Endpoint was accepted as a Notification");
+    }
+    if newos_user_rt::map_page(0x3000_0000, Rights::WRITE.union(Rights::EXEC))
+        != Err(SysError::InvalidArgument)
+    {
+        selftest_fail(out, "Phase 2i a writable and executable page was mapped");
+    }
+
+    if cap_delete(child).is_err() || cap_delete(parent).is_err() || cap_delete(read_only).is_err() {
+        selftest_fail(out, "Phase 2i cleanup");
+    }
+    if take(SOURCE) != Ok(0) {
+        selftest_fail(out, "Phase 2i left signal bits behind");
+    }
+    let _ = writeln!(
+        out,
+        "[supervisor-pd] Phase 2i capability authority (attenuation, badge, revoke, delete, W^X): OK"
+    );
+    out.flush();
 }
 
 fn run_phase2b_server_chaos_selftest(out: &mut BufferedConsole<1024>) {
@@ -1412,7 +1896,7 @@ pub fn main() -> ! {
                 "[supervisor-pd] resumed in fresh TTBR0_EL1 VSpace after PD 0 respawn"
             );
             out.flush();
-            run_root_supervisor(&mut out)
+            run_root_supervisor(&mut out, 0)
         }
         let _ = writeln!(
             out,
@@ -1429,7 +1913,7 @@ pub fn main() -> ! {
     if info.interactive_shell {
         // Standalone `newos-shell-pd` runs in its own isolated EL0 process; PD 0 serves as the
         // minimal root supervisor + hardware watchdog loop.
-        run_root_supervisor(&mut out)
+        run_root_supervisor(&mut out, 0)
     }
 
     // Automated self-test mode (`cargo xtask test`)
@@ -1452,6 +1936,12 @@ pub fn main() -> ! {
     run_net_selftest(&mut out);
     run_phase1_el1_selftest(&mut out);
     run_phase2_worker_chaos_selftest(&mut log_rx, &mut out);
+    run_phase2d_reply_right_selftest(&mut log_rx, &mut out);
+    run_phase2e_panic_respawn_selftest(&mut log_rx, &mut out);
+    run_phase2f_phys_addr_selftest(&mut out);
+    run_phase2g_stale_thread_cap_selftest(&mut log_rx, &mut out);
+    run_phase2h_pinned_frame_selftest(&mut out);
+    run_phase2i_capability_authority_selftest(&mut out);
     run_phase2b_server_chaos_selftest(&mut out);
     run_phase3a_aarch64_bench(&mut out);
 

@@ -273,9 +273,103 @@ impl crate::Xof for Shake256 {
     }
 }
 
+/// Bytes of the fresh value the key vault contributes to every key exchange.
+pub const KEX_NONCE_BYTES: usize = 32;
+
+const KEX_BIND_DOMAIN: &[u8; 21] = b"newos-ssh-kex-bind-v1";
+
+/// Exchange hash of one key exchange: the hash of the handshake transcript bound to a nonce
+/// the key vault drew for this exchange alone.
+///
+/// The vault computes this itself from a nonce nobody else chose, so every exchange hash it
+/// signs is new by construction. That is what stops a recorded login from being replayed
+/// against it: an old exchange hash can never be produced again.
+#[must_use]
+pub fn kex_exchange_hash(
+    transcript_hash: &[u8; DIGEST_BYTES],
+    vault_nonce: &[u8; KEX_NONCE_BYTES],
+) -> [u8; DIGEST_BYTES] {
+    let mut input = [0u8; 21 + DIGEST_BYTES + KEX_NONCE_BYTES];
+    input[..21].copy_from_slice(KEX_BIND_DOMAIN);
+    input[21..21 + DIGEST_BYTES].copy_from_slice(transcript_hash);
+    input[21 + DIGEST_BYTES..].copy_from_slice(vault_nonce);
+    sha3_512(&input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kex_exchange_hash_depends_on_transcript_and_nonce() {
+        let t1 = sha3_512(b"transcript-1");
+        let t2 = sha3_512(b"transcript-2");
+        let n1 = [1u8; KEX_NONCE_BYTES];
+        let n2 = [2u8; KEX_NONCE_BYTES];
+        let h = kex_exchange_hash(&t1, &n1);
+        assert_eq!(h, kex_exchange_hash(&t1, &n1));
+        assert_ne!(h, kex_exchange_hash(&t1, &n2));
+        assert_ne!(h, kex_exchange_hash(&t2, &n1));
+        // Not the bare transcript hash, and not a plain hash of the two parts joined.
+        assert_ne!(h, t1);
+        let mut joined = [0u8; DIGEST_BYTES + KEX_NONCE_BYTES];
+        joined[..DIGEST_BYTES].copy_from_slice(&t1);
+        joined[DIGEST_BYTES..].copy_from_slice(&n1);
+        assert_ne!(h, sha3_512(&joined));
+    }
+
+    /// Deterministic, non-repeating test input.
+    fn pattern(buf: &mut [u8]) {
+        let mut x = 0x243F_6A88_85A3_08D3u64;
+        for b in buf.iter_mut() {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *b = x.to_be_bytes()[0];
+        }
+    }
+
+    #[test]
+    fn sha3_512_matches_reference_implementation_at_every_length_up_to_300() {
+        use ::sha3::Digest;
+        // Covers empty input, every position around the 72-byte rate boundary, and inputs
+        // spanning up to five blocks.
+        let mut data = [0u8; 300];
+        pattern(&mut data);
+        for len in 0..=data.len() {
+            let expected = ::sha3::Sha3_512::digest(&data[..len]);
+            assert_eq!(
+                sha3_512(&data[..len]).as_slice(),
+                expected.as_slice(),
+                "SHA3-512 mismatch at input length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn shake256_matches_reference_implementation_across_block_boundaries() {
+        use ::shake::digest::{ExtendableOutput, Update, XofReader};
+        // Input lengths around the 136-byte rate and the sizes production uses (72..=96 for
+        // the CSPRNG, 208 for session-key derivation); output lengths within one block, at
+        // the block boundary, and across several squeezed blocks.
+        let mut data = [0u8; 300];
+        pattern(&mut data);
+        for in_len in [0, 1, 71, 72, 73, 96, 135, 136, 137, 208, 271, 272, 273, 300] {
+            for out_len in [1, 32, 64, 135, 136, 137, 200, 272, 273, 512] {
+                let mut expected = [0u8; 512];
+                let mut reference = ::shake::Shake256::default();
+                reference.update(&data[..in_len]);
+                reference.finalize_xof().read(&mut expected[..out_len]);
+                let mut actual = [0u8; 512];
+                shake256(&data[..in_len], &mut actual[..out_len]);
+                assert_eq!(
+                    actual[..out_len],
+                    expected[..out_len],
+                    "SHAKE256 mismatch at input length {in_len}, output length {out_len}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn fips202_sha3_512_empty_vector() {

@@ -538,15 +538,19 @@ impl<'a, D: Device> NetStack<'a, D> {
 
         // Check active connection liveness or promote the next established socket.
         if let Some(idx) = self.active_tcp {
-            let sock = self.sockets.get::<tcp::Socket>(self.tcp_handles[idx]);
-            if !(sock.is_active() && (sock.may_recv() || sock.may_send())) {
+            let sock = self.sockets.get_mut::<tcp::Socket>(self.tcp_handles[idx]);
+            if !tcp_session_live(sock) {
+                // The peer has finished (or the socket died). Close our side as well, so the
+                // socket leaves the half-closed state and returns to the listener pool
+                // instead of pinning the active slot against every later connection.
+                sock.close();
                 self.active_tcp = None;
             }
         }
         if self.active_tcp.is_none() {
             for i in 0..SSH_LISTEN_BACKLOG {
                 let sock = self.sockets.get::<tcp::Socket>(self.tcp_handles[i]);
-                if sock.is_active() && (sock.may_recv() || sock.may_send()) {
+                if tcp_session_live(sock) {
                     self.active_tcp = Some(i);
                     break;
                 }
@@ -573,8 +577,7 @@ impl<'a, D: Device> NetStack<'a, D> {
         let Some(handle) = self.active_handle() else {
             return false;
         };
-        let sock = self.sockets.get::<tcp::Socket>(handle);
-        sock.is_active() && (sock.may_recv() || sock.may_send())
+        tcp_session_live(self.sockets.get::<tcp::Socket>(handle))
     }
 
     #[inline]
@@ -866,6 +869,15 @@ impl<'a, D: Device> NetStack<'a, D> {
     }
 }
 
+/// Whether a TCP socket still carries a session worth serving: it is established and either
+/// the peer can still send, or bytes it already sent are waiting to be read. Once the peer has
+/// closed its side and everything it sent has been read, the session is over, even though the
+/// local side could technically still send.
+#[cfg(feature = "tcp")]
+fn tcp_session_live(sock: &tcp::Socket<'_>) -> bool {
+    sock.is_active() && (sock.may_recv() || sock.can_recv())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,6 +1100,111 @@ mod tests {
             );
             assert_eq!(s_recv, client_payload);
             assert!(saw_disconnected, "round {round} should emit Disconnected");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ipv4")]
+    fn peer_close_ends_the_session_and_the_next_connection_is_served() {
+        let mut storage = NetStackStorage::new();
+        let server_cfg = NetConfig {
+            ip: [10, 0, 2, 15],
+            prefix_len: 24,
+            gateway: Some([10, 0, 2, 2]),
+            dns: None,
+        };
+        let mut server = NetStack::new(
+            WireEnd::new(),
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            server_cfg,
+            SSH_PORT,
+            0,
+            &mut storage,
+        );
+        let mut client_dev = WireEnd::new();
+        let mut client_iface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                0x02, 0x00, 0x00, 0x00, 0x00, 0x02,
+            ]))),
+            &mut client_dev,
+            Instant::from_millis(0),
+        );
+        client_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 2, 20), 24));
+        });
+        let mut c_rx = [0u8; 2048];
+        let mut c_tx = [0u8; 2048];
+        let mut c_storage = [SocketStorage::EMPTY; 1];
+        let mut c_sockets = SocketSet::new(&mut c_storage[..]);
+        let c_handle = c_sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut c_rx[..]),
+            tcp::SocketBuffer::new(&mut c_tx[..]),
+        ));
+
+        // Two clients in a row. Each sends a few bytes and closes. The server side never
+        // calls `close()` itself: ending the session is the peer's doing.
+        for round in 0..2u16 {
+            c_sockets
+                .get_mut::<tcp::Socket>(c_handle)
+                .connect(
+                    client_iface.context(),
+                    (IpAddress::v4(10, 0, 2, 15), SSH_PORT),
+                    41_000 + round,
+                )
+                .expect("client connect");
+            let payload = [b'a' + round.to_le_bytes()[0]; 64];
+            let mut sent = 0usize;
+            let mut got = [0u8; 64];
+            let mut got_len = 0usize;
+            let mut saw_connected = false;
+            let mut saw_disconnected = false;
+            let mut client_closed = false;
+
+            for step in 0..400i64 {
+                let now = i64::from(round) * 5_000 + step * 10;
+                let _ =
+                    client_iface.poll(Instant::from_millis(now), &mut client_dev, &mut c_sockets);
+                pump_wire(&mut client_dev, &mut server.device);
+                match server.poll(now) {
+                    TcpEvent::Connected => saw_connected = true,
+                    TcpEvent::Disconnected => saw_disconnected = true,
+                    TcpEvent::None => {}
+                }
+                pump_wire(&mut client_dev, &mut server.device);
+
+                let cs = c_sockets.get_mut::<tcp::Socket>(c_handle);
+                if sent < payload.len()
+                    && cs.can_send()
+                    && let Ok(n) = cs.send_slice(&payload[sent..])
+                {
+                    sent += n;
+                }
+                if got_len < got.len() {
+                    got_len += server.recv(&mut got[got_len..]);
+                }
+                if got_len == got.len() && !client_closed {
+                    c_sockets.get_mut::<tcp::Socket>(c_handle).close();
+                    client_closed = true;
+                }
+                if saw_disconnected && !c_sockets.get::<tcp::Socket>(c_handle).is_open() {
+                    break;
+                }
+            }
+
+            assert!(saw_connected, "round {round}: connection must be served");
+            assert_eq!(
+                got, payload,
+                "round {round}: bytes sent before the close arrive"
+            );
+            assert!(
+                saw_disconnected,
+                "round {round}: the peer closing must end the session"
+            );
+            assert!(!server.is_connected());
+            assert!(
+                !c_sockets.get::<tcp::Socket>(c_handle).is_open(),
+                "round {round}: the server must close its side so the peer's socket completes"
+            );
         }
     }
 

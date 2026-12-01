@@ -2,6 +2,7 @@
 
 //! Shared ABI contract between the microkernel (EL1) and EL0 protection domains.
 
+pub mod dma;
 pub mod ring;
 pub mod timestamp;
 #[cfg(feature = "sha3")]
@@ -481,7 +482,7 @@ pub enum SyscallNumber {
     MmioRead32 = 10,
     /// Non-blocking 1-byte read from the early debug serial console: `(console_cap)` (`Rights::READ`).
     DebugRead = 11,
-    /// Read packed system info `(power_cap)` (`Rights::READ`) -> `(interactive << 32) | (domain_count << 16) | online_cpus`.
+    /// Read packed system info `(power_cap)` (`Rights::READ`) -> `(role_table << 40) | (interactive << 32) | (domain_count << 16) | online_cpus` (see [`sys_info_roles`]).
     SysInfo = 12,
     /// Capability-scoped 32-bit MMIO write `(mmio_cap_id, byte_offset, value)` for EL0 drivers.
     MmioWrite32 = 13,
@@ -645,6 +646,44 @@ pub enum DomainRoleId {
     Net = 3,
     Key = 4,
     Ssh = 5,
+}
+
+/// Layout of the role table in the upper bits of the `SysInfo` word: three bits per
+/// protection-domain slot, `0` for an empty slot and `role + 1` for an active one.
+pub mod sys_info_roles {
+    use super::DomainRoleId;
+
+    /// Bit position of slot 0's entry in the `SysInfo` word.
+    pub const SHIFT: u32 = 40;
+    /// Bits per slot.
+    pub const BITS_PER_SLOT: u32 = 3;
+    /// Number of slots the table can describe.
+    pub const MAX_SLOTS: usize = 8;
+
+    /// Table entry for an active domain of `role` in `slot` (0 if the slot is out of range).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // `slot < MAX_SLOTS` is checked first.
+    pub const fn encode(slot: usize, role: DomainRoleId) -> u32 {
+        if slot >= MAX_SLOTS {
+            return 0;
+        }
+        ((role as u32) + 1) << (slot as u32 * BITS_PER_SLOT)
+    }
+
+    /// Role of the active domain in `slot`, if any.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // `slot < MAX_SLOTS` is checked first.
+    pub const fn decode(table: u32, slot: usize) -> Option<DomainRoleId> {
+        if slot >= MAX_SLOTS {
+            return None;
+        }
+        let entry = (table >> (slot as u32 * BITS_PER_SLOT)) & 0b111;
+        if entry == 0 {
+            None
+        } else {
+            DomainRoleId::from_u64(entry as u64 - 1)
+        }
+    }
 }
 
 impl DomainRoleId {
@@ -1010,12 +1049,279 @@ impl TryFrom<u64> for ShutdownStatus {
     }
 }
 
+/// Restart policy of the root supervisor.
+///
+/// Exponential backoff, a restart-intensity limit, and a circuit breaker that opens when the
+/// limit is hit and lets one probe restart through after a cooldown. Pure state machine over
+/// caller-supplied timestamps, so it can be tested on the host and is the single definition
+/// the supervisor runs.
+pub mod supervision {
+    use crate::DomainRoleId;
+
+    /// Number of role slots tracked (`DomainRoleId` discriminants `0..ROLE_COUNT`).
+    pub const ROLE_COUNT: usize = 6;
+    /// Restarts allowed per intensity window before the breaker opens.
+    pub const MAX_RESTARTS_IN_WINDOW: u32 = 5;
+    /// First backoff delay; doubles on every restart in the window.
+    pub const INITIAL_BACKOFF_MS: u64 = 10;
+    /// Upper bound of the backoff delay.
+    pub const MAX_BACKOFF_MS: u64 = 1_000;
+
+    /// What the supervisor should do about a faulted domain.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RestartDecision {
+        /// Wait `delay_ms`, then respawn the domain.
+        Respawn { delay_ms: u64 },
+        /// The breaker is open for this role: do not respawn now. A probe restart becomes
+        /// due after the cooldown (see [`RestartPolicy::take_due_probe`]).
+        Tripped,
+    }
+
+    /// Per-role restart bookkeeping.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RestartPolicy {
+        restarts: [u32; ROLE_COUNT],
+        backoff_ms: [u64; ROLE_COUNT],
+        window_start: [u64; ROLE_COUNT],
+        tripped_at: [Option<u64>; ROLE_COUNT],
+        window_ticks: u64,
+        cooldown_ticks: u64,
+    }
+
+    impl RestartPolicy {
+        /// `window_ticks` is the restart-intensity window and `cooldown_ticks` how long an
+        /// open breaker waits before allowing a probe, both in the caller's time unit.
+        #[must_use]
+        pub const fn new(window_ticks: u64, cooldown_ticks: u64) -> Self {
+            Self {
+                restarts: [0; ROLE_COUNT],
+                backoff_ms: [INITIAL_BACKOFF_MS; ROLE_COUNT],
+                window_start: [0; ROLE_COUNT],
+                tripped_at: [None; ROLE_COUNT],
+                window_ticks,
+                cooldown_ticks,
+            }
+        }
+
+        const fn index(role: DomainRoleId) -> usize {
+            let idx = role as usize;
+            if idx < ROLE_COUNT {
+                idx
+            } else {
+                ROLE_COUNT - 1
+            }
+        }
+
+        /// Whether the breaker is currently open for `role`.
+        #[must_use]
+        pub const fn is_tripped(&self, role: DomainRoleId) -> bool {
+            self.tripped_at[Self::index(role)].is_some()
+        }
+
+        /// Record a fault of `role` at time `now` and decide what to do.
+        pub fn on_fault(&mut self, role: DomainRoleId, now: u64) -> RestartDecision {
+            let idx = Self::index(role);
+            if self.tripped_at[idx].is_some() {
+                return RestartDecision::Tripped;
+            }
+            if now.saturating_sub(self.window_start[idx]) > self.window_ticks {
+                self.window_start[idx] = now;
+                self.restarts[idx] = 0;
+                self.backoff_ms[idx] = INITIAL_BACKOFF_MS;
+            }
+            if self.restarts[idx] >= MAX_RESTARTS_IN_WINDOW {
+                self.tripped_at[idx] = Some(now);
+                return RestartDecision::Tripped;
+            }
+            let delay_ms = self.backoff_ms[idx];
+            self.backoff_ms[idx] = delay_ms.saturating_mul(2).min(MAX_BACKOFF_MS);
+            self.restarts[idx] += 1;
+            RestartDecision::Respawn { delay_ms }
+        }
+
+        /// If some role's breaker has been open for at least the cooldown, close it and
+        /// return that role so the caller can attempt one probe restart. A further fault in
+        /// the new window opens the breaker again straight away.
+        pub fn take_due_probe(&mut self, now: u64) -> Option<DomainRoleId> {
+            for idx in 0..ROLE_COUNT {
+                if let Some(tripped) = self.tripped_at[idx]
+                    && now.saturating_sub(tripped) >= self.cooldown_ticks
+                    && let Some(role) = DomainRoleId::from_u64(idx as u64)
+                {
+                    self.tripped_at[idx] = None;
+                    self.window_start[idx] = now;
+                    self.restarts[idx] = MAX_RESTARTS_IN_WINDOW;
+                    self.backoff_ms[idx] = MAX_BACKOFF_MS;
+                    return Some(role);
+                }
+            }
+            None
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const WINDOW: u64 = 10_000;
+        const COOLDOWN: u64 = 30_000;
+
+        #[test]
+        fn crash_loop_backs_off_then_trips() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            let mut now = 1_000;
+            for want in [10, 20, 40, 80, 160] {
+                assert_eq!(
+                    policy.on_fault(DomainRoleId::Ssh, now),
+                    RestartDecision::Respawn { delay_ms: want }
+                );
+                now += want;
+            }
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Ssh, now),
+                RestartDecision::Tripped
+            );
+            assert!(policy.is_tripped(DomainRoleId::Ssh));
+            // Other roles are unaffected.
+            assert!(!policy.is_tripped(DomainRoleId::Net));
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Net, now),
+                RestartDecision::Respawn { delay_ms: 10 }
+            );
+        }
+
+        #[test]
+        fn tripped_breaker_allows_a_probe_after_the_cooldown() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            let mut now = 0;
+            for _ in 0..MAX_RESTARTS_IN_WINDOW {
+                let _ = policy.on_fault(DomainRoleId::Key, now);
+                now += 1;
+            }
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Key, now),
+                RestartDecision::Tripped
+            );
+            let tripped_at = now;
+            // Not due before the cooldown has elapsed; the domain stays down.
+            assert_eq!(policy.take_due_probe(tripped_at + COOLDOWN - 1), None);
+            assert!(policy.is_tripped(DomainRoleId::Key));
+            // Due exactly once at the cooldown.
+            let probe_time = tripped_at + COOLDOWN;
+            assert_eq!(policy.take_due_probe(probe_time), Some(DomainRoleId::Key));
+            assert_eq!(policy.take_due_probe(probe_time), None);
+            assert!(!policy.is_tripped(DomainRoleId::Key));
+            // If the probed domain crashes again within the window, the breaker reopens
+            // immediately instead of starting another fast crash loop.
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Key, probe_time + 5),
+                RestartDecision::Tripped
+            );
+            assert_eq!(policy.take_due_probe(probe_time + 5 + COOLDOWN - 1), None);
+            assert_eq!(
+                policy.take_due_probe(probe_time + 5 + COOLDOWN),
+                Some(DomainRoleId::Key)
+            );
+        }
+
+        #[test]
+        fn a_probe_that_survives_the_window_restores_normal_backoff() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            for now in 0..=u64::from(MAX_RESTARTS_IN_WINDOW) {
+                let _ = policy.on_fault(DomainRoleId::Shell, now);
+            }
+            let probe_time = u64::from(MAX_RESTARTS_IN_WINDOW) + COOLDOWN;
+            assert_eq!(policy.take_due_probe(probe_time), Some(DomainRoleId::Shell));
+            // A fault long after the probe starts a fresh window with the initial backoff.
+            assert_eq!(
+                policy.on_fault(DomainRoleId::Shell, probe_time + WINDOW + 1),
+                RestartDecision::Respawn {
+                    delay_ms: INITIAL_BACKOFF_MS
+                }
+            );
+        }
+
+        #[test]
+        fn faults_spread_beyond_the_window_never_trip() {
+            let mut policy = RestartPolicy::new(WINDOW, COOLDOWN);
+            let mut now = 0;
+            for _ in 0..20 {
+                assert_eq!(
+                    policy.on_fault(DomainRoleId::Net, now),
+                    RestartDecision::Respawn {
+                        delay_ms: INITIAL_BACKOFF_MS
+                    }
+                );
+                now += WINDOW + 1;
+            }
+            assert!(!policy.is_tripped(DomainRoleId::Net));
+        }
+    }
+}
+
+/// Command words understood by `newos-worker-pd`, the IPC echo and fault-injection domain used
+/// by the on-target self-tests, and the words it sends back on `CapId::BOOTSTRAP_LOG_EP`.
+///
+/// The words sent on the log endpoint have a length byte above
+/// [`log_ipc::MAX_CHUNK_BYTES`], so they can never be mistaken for a log chunk.
+pub mod worker_ipc {
+    /// Sent to the worker's endpoint: make one `IpcCall` on `BOOTSTRAP_LOG_EP` carrying
+    /// [`CALL_WORD`], remember the reply, then send [`CALL_DONE_WORD`] on the same endpoint.
+    pub const CMD_CALL_SUPERVISOR: u64 = 0xCA11_5E1F_0000_0001;
+    /// Called on the worker's endpoint: reply with the value the last
+    /// [`CMD_CALL_SUPERVISOR`] call returned (or [`CALL_FAILED_BASE`] plus the error code).
+    pub const CMD_QUERY_CALL_RESULT: u64 = 0xCA11_5E1F_0000_0002;
+    /// Payload of the worker's call on `BOOTSTRAP_LOG_EP`.
+    pub const CALL_WORD: u64 = 0xFF00_CA11_0000_0001;
+    /// Sent by the worker on `BOOTSTRAP_LOG_EP` once its call has returned.
+    pub const CALL_DONE_WORD: u64 = 0xFF00_CA11_0000_0002;
+    /// Sent to the worker's endpoint: panic. Exercises the path from a Rust panic in a
+    /// protection domain to the supervisor's fault notification.
+    pub const CMD_PANIC: u64 = 0xCA11_5E1F_0000_0003;
+    /// Base of the value reported when the worker's call failed.
+    pub const CALL_FAILED_BASE: u64 = 0xFA11_0000_0000_0000;
+
+    const _: () = assert!((CALL_WORD >> 56) as usize > super::log_ipc::MAX_CHUNK_BYTES);
+    const _: () = assert!((CALL_DONE_WORD >> 56) as usize > super::log_ipc::MAX_CHUNK_BYTES);
+}
+
 /// Register-only IPC log chunk framing for `CapId::BOOTSTRAP_LOG_EP`.
 ///
 /// Packs up to 7 UTF-8 bytes into a single 64-bit `Endpoint` payload register:
 /// - bits `56..64`: chunk byte length (`0..=7`)
 /// - bits `0..56`: little-endian payload bytes `0..len`
 pub mod log_ipc {
+    /// Buffer size for [`lost_note`].
+    pub const LOST_NOTE_BYTES: usize = 48;
+
+    /// Text a domain sends ahead of its next log line after `lost` earlier writes could not
+    /// be delivered, for example `[3 earlier log writes lost]`.
+    #[must_use]
+    pub fn lost_note(lost: u32, buf: &mut [u8; LOST_NOTE_BYTES]) -> &str {
+        const TAIL: &[u8] = b" earlier log writes lost]\n";
+        let mut digits = [0u8; 10];
+        let mut n = lost;
+        let mut count = 0;
+        loop {
+            digits[count] = b'0' + (n % 10).to_le_bytes()[0];
+            count += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let mut len = 0;
+        buf[len] = b'[';
+        len += 1;
+        for d in digits[..count].iter().rev() {
+            buf[len] = *d;
+            len += 1;
+        }
+        buf[len..len + TAIL.len()].copy_from_slice(TAIL);
+        len += TAIL.len();
+        core::str::from_utf8(&buf[..len]).unwrap_or("[log writes lost]\n")
+    }
+
     /// Maximum UTF-8 bytes carried in a single 64-bit fastpath IPC log message.
     pub const MAX_CHUNK_BYTES: usize = 7;
 
@@ -1489,6 +1795,13 @@ pub mod supervisor_notif {
     pub const SHUTDOWN_MASK: u64 = SHUTDOWN_OK | SHUTDOWN_FAIL | REBOOT;
     /// Stamped by EL1 on PD 0's `BOOTSTRAP_FAULT_NOTIF` after a fresh-VSpace `supervisor-pd` respawn.
     pub const SUPERVISOR_RESPAWNED_BIT: u64 = 1u64 << 11;
+    /// Stamped by EL1 on PD 0's `BOOTSTRAP_FAULT_NOTIF` when `supervisor-pd` itself faulted.
+    ///
+    /// The supervisor was redirected to its registered recovery handler. Deliberately outside
+    /// [`FAULT_PD_MASK`], so it can never be read as "protection domain N faulted".
+    pub const SUPERVISOR_SELF_FAULT_BIT: u64 = 1u64 << 12;
+    const _: () = assert!(SUPERVISOR_SELF_FAULT_BIT & (FAULT_PD_MASK | SHUTDOWN_MASK) == 0);
+    const _: () = assert!(SUPERVISOR_SELF_FAULT_BIT != SUPERVISOR_RESPAWNED_BIT);
     /// Combined wait mask used by `newos-supervisor-pd` in `run_root_supervisor`.
     pub const WAIT_MASK: u64 = FAULT_PD_MASK | SHUTDOWN_MASK;
 
@@ -1528,6 +1841,10 @@ pub mod key_ipc {
     pub const MLDSA87_PK_BYTES: usize = 2592;
     /// ML-DSA-87 (NIST FIPS 204) signature size in bytes.
     pub const MLDSA87_SIG_BYTES: usize = 4627;
+    /// FIPS 204 context string for host signatures over the key-exchange hash.
+    pub const CTX_KEX: &[u8] = b"newos-ssh-kex-v1";
+    /// FIPS 204 context string for client public-key authentication signatures.
+    pub const CTX_USERAUTH: &[u8] = b"newos-ssh-userauth-v1";
     /// Maximum random bytes `newos-ssh-pd` may request per KEX window (`<= 256 B` cap with margin).
     pub const MAX_RANDOM_BYTES_PER_WINDOW: usize = 256;
     /// Maximum chunk payload bytes carried in a single 64-bit IPC register word.
@@ -1550,6 +1867,9 @@ pub mod key_ipc {
     pub const OP_VERIFY_PUSH_SIG_BASE: u8 = 0x40; // 0x40..=0x47 carries 0..=7 bytes
     pub const OP_VERIFY_COMMIT: u8 = 0x07;
     pub const OP_CLOSE_SESSION: u8 = 0x08;
+    /// Read word `idx` (`0..4`) of the 32-byte nonce the vault drew for the signature made by
+    /// the last `OP_SIGN_KEX_COMMIT`.
+    pub const OP_SIGN_KEX_READ_NONCE_WORD: u8 = 0x09;
 
     /// Reply status codes.
     pub const REPLY_DENIED: u64 = 0;
@@ -2136,5 +2456,49 @@ mod tests {
             assert_eq!(key_ipc::decode_chunk_req(req, base_op), Some(([0u8; 7], 0)));
             assert_eq!(key_ipc::decode_chunk_req(0, base_op), None);
         }
+    }
+
+    #[test]
+    fn sys_info_role_table_roundtrips_every_slot_and_role() {
+        use super::sys_info_roles::{MAX_SLOTS, decode, encode};
+        let roles = [
+            DomainRoleId::Supervisor,
+            DomainRoleId::Shell,
+            DomainRoleId::Worker,
+            DomainRoleId::Net,
+            DomainRoleId::Key,
+            DomainRoleId::Ssh,
+        ];
+        let mut table = 0u32;
+        for (slot, role) in roles.iter().enumerate() {
+            table |= encode(slot, *role);
+        }
+        for (slot, role) in roles.iter().enumerate() {
+            assert_eq!(decode(table, slot), Some(*role));
+        }
+        assert_eq!(decode(table, 6), None, "empty slot");
+        assert_eq!(decode(table, MAX_SLOTS), None, "slot outside the table");
+        assert_eq!(encode(MAX_SLOTS, DomainRoleId::Ssh), 0);
+        assert_eq!(
+            u64::from(table) << super::sys_info_roles::SHIFT >> 40,
+            u64::from(table)
+        );
+    }
+
+    #[test]
+    fn the_lost_log_note_names_the_count() {
+        let mut buf = [0u8; log_ipc::LOST_NOTE_BYTES];
+        assert_eq!(
+            log_ipc::lost_note(1, &mut buf),
+            "[1 earlier log writes lost]\n"
+        );
+        assert_eq!(
+            log_ipc::lost_note(42, &mut buf),
+            "[42 earlier log writes lost]\n"
+        );
+        assert_eq!(
+            log_ipc::lost_note(u32::MAX, &mut buf),
+            "[4294967295 earlier log writes lost]\n"
+        );
     }
 }

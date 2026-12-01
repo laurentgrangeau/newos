@@ -14,6 +14,7 @@ const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const DT_NULL: u64 = 0;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
@@ -67,6 +68,8 @@ pub struct ParsedElf64 {
     /// Validated file range and stride for streaming `DT_RELA` relocations.
     rela_table: Option<RelaTable>,
     reloc_count: usize,
+    /// `PT_GNU_RELRO` range `[start, end)` in loaded virtual addresses.
+    relro: Option<(u64, u64)>,
 }
 
 impl ParsedElf64 {
@@ -84,6 +87,26 @@ impl ParsedElf64 {
     #[must_use]
     pub const fn reloc_count(&self) -> usize {
         self.reloc_count
+    }
+
+    /// Whole pages `[first, end)` to make read-only once relocations are applied, from the
+    /// image's `PT_GNU_RELRO` segment. A page only partly inside the segment also holds
+    /// ordinary writable data and is left writable.
+    #[must_use]
+    pub const fn relro_page_range(&self) -> Option<(u64, u64)> {
+        let Some((start, end)) = self.relro else {
+            return None;
+        };
+        let Some(first) = start.checked_add(crate::memory::PAGE_MASK) else {
+            return None;
+        };
+        let first = first & !crate::memory::PAGE_MASK;
+        let end = end & !crate::memory::PAGE_MASK;
+        if first < end {
+            Some((first, end))
+        } else {
+            None
+        }
     }
 
     /// Stream every `R_AARCH64_RELATIVE` relocation directly from `bytes`.
@@ -304,6 +327,7 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<ParsedElf64, SysError> {
 /// - [`SysError::InvalidArgument`] if the header, program headers, segment bounds, W^X flags, or `DT_RELA` table are malformed.
 /// - [`SysError::Unsupported`] if the image is not 64-bit little-endian `AArch64` `ET_EXEC`/`ET_DYN`.
 /// - [`SysError::OutOfMemory`] if the image exceeds [`MAX_LOAD_SEGMENTS`].
+#[allow(clippy::too_many_lines)] // One pass over the header and program headers.
 pub fn parse_elf64_with_base(bytes: &[u8], pie_base: u64) -> Result<ParsedElf64, SysError> {
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
         return Err(SysError::InvalidArgument);
@@ -341,6 +365,7 @@ pub fn parse_elf64_with_base(bytes: &[u8], pie_base: u64) -> Result<ParsedElf64,
     let mut segments = [None; MAX_LOAD_SEGMENTS];
     let mut segment_count = 0usize;
     let mut dyn_range: Option<(usize, usize)> = None;
+    let mut relro: Option<(u64, u64)> = None;
 
     for i in 0..phnum {
         let off = phoff
@@ -365,6 +390,16 @@ pub fn parse_elf64_with_base(bytes: &[u8], pie_base: u64) -> Result<ParsedElf64,
             dyn_range = Some((d_off, d_end));
             continue;
         }
+        if p_type == PT_GNU_RELRO {
+            let start = read_u64_le(bytes, off + 16)?
+                .checked_add(load_base)
+                .ok_or(SysError::InvalidArgument)?;
+            let end = start
+                .checked_add(read_u64_le(bytes, off + 40)?)
+                .ok_or(SysError::InvalidArgument)?;
+            relro = Some((start, end));
+            continue;
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -377,6 +412,22 @@ pub fn parse_elf64_with_base(bytes: &[u8], pie_base: u64) -> Result<ParsedElf64,
 
     if segment_count == 0 {
         return Err(SysError::InvalidArgument);
+    }
+
+    // A RELRO range must lie inside one writable segment: it names data that is writable
+    // while relocations are applied and read-only afterwards.
+    if let Some((start, end)) = relro {
+        let inside_writable = segments[..segment_count].iter().flatten().any(|seg| {
+            seg.flags.writable
+                && start >= seg.vaddr
+                && seg
+                    .vaddr
+                    .checked_add(seg.mem_size)
+                    .is_some_and(|seg_end| end <= seg_end)
+        });
+        if !inside_writable {
+            return Err(SysError::InvalidArgument);
+        }
     }
 
     let (rela_table, reloc_count) = match dyn_range {
@@ -394,6 +445,7 @@ pub fn parse_elf64_with_base(bytes: &[u8], pie_base: u64) -> Result<ParsedElf64,
         segment_count,
         rela_table,
         reloc_count,
+        relro,
     })
 }
 
@@ -558,12 +610,48 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
+
+    /// One program header with every byte arbitrary, at any load base: whenever it is
+    /// accepted as a loadable segment, the segment lies inside the file, fits below the
+    /// user address limit without overflow, belongs to user space, and is never both
+    /// writable and executable.
+    ///
+    /// This checks the segment parser on its own. The whole-image parser returns these
+    /// segments unchanged, but that composition is not proved here: every harness that
+    /// called `parse_elf64` (the original 64-byte one included) ran the verifier out of
+    /// memory or past ten minutes on a 15 GB machine. Panic-freedom of the whole parser is
+    /// covered by the property test and the fuzz target instead.
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn parse_elf64_never_panics_on_arbitrary_64_byte_header() {
-        let data: [u8; 64] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= data.len());
-        let _ = parse_elf64(&data[..len]);
+    fn load_segment_accepted_is_in_bounds_and_never_writable_executable() {
+        let header: [u8; 56] = kani::any();
+        let load_base: u64 = kani::any();
+        let parsed = parse_load_segment(&header, 0, load_base);
+        // The accepting path must be reachable, or the assertions below prove nothing.
+        kani::cover!(parsed.is_ok(), "a program header can be accepted");
+        kani::cover!(
+            parsed.is_ok_and(|seg| seg.flags.writable),
+            "a writable segment can be accepted"
+        );
+        kani::cover!(
+            parsed.is_ok_and(|seg| seg.flags.executable),
+            "an executable segment can be accepted"
+        );
+        if let Ok(seg) = parsed {
+            assert!(
+                seg.file_offset
+                    .checked_add(seg.file_size)
+                    .is_some_and(|end| end <= header.len())
+            );
+            assert!(seg.file_size as u64 <= seg.mem_size);
+            assert!(
+                seg.vaddr
+                    .checked_add(seg.mem_size)
+                    .is_some_and(|end| end < USER_LIMIT)
+            );
+            assert!(seg.vaddr >= load_base);
+            assert!(!(seg.flags.writable && seg.flags.executable));
+            assert!(seg.flags.user);
+        }
     }
 }

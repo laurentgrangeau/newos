@@ -446,13 +446,14 @@ fn t2_ipc_retype_exhaustion_and_unsupported_types() {
         Err(SysError::Unsupported)
     );
 
-    // Exhaust endpoint pool (7 bootstrap + 9 retyped = 16 max)
+    // Exhaust endpoint pool (7 bootstrap + 9 retyped = 16 max). Slots 20..=28 are free in
+    // the supervisor's table; slot 38 holds its `IoSpace`.
     for i in 0..9 {
         ipc.untyped_retype_for(
             0,
             CapId::BOOTSTRAP_UNTYPED,
             ObjectType::Endpoint,
-            30 + i,
+            20 + i,
             &mut inv,
         )
         .unwrap();
@@ -1209,28 +1210,53 @@ fn t2_bench_emits_all_12_m1_extended_metrics() {
     );
 }
 
-#[test]
-fn t2_safety_forbid_unsafe_code_on_all_8_safe_crates() {
-    let root = find_repo_root();
-    let safe_roots = [
-        ("abi", "crates/abi/src/lib.rs"),
-        ("kernel-core", "crates/kernel-core/src/lib.rs"),
-        ("kernel", "crates/kernel/src/main.rs"),
-        ("shell-core", "crates/shell-core/src/lib.rs"),
-        ("supervisor-pd", "crates/supervisor-pd/src/main.rs"),
-        ("worker-pd", "crates/worker-pd/src/main.rs"),
-        ("net", "crates/net/src/lib.rs"),
-        ("bench", "crates/bench/src/main.rs"),
-    ];
+/// Crates allowed to contain `unsafe`: the hardware layer and the syscall runtime.
+const UNSAFE_ALLOWED_CRATES: [&str; 2] = ["hal", "user-rt"];
 
-    for (crate_name, rel_root) in safe_roots {
-        let crate_dir = root.join("crates").join(crate_name);
+/// Every crate directory under `crates/` and `experimental/`, as `(tree, name)`.
+fn workspace_crate_dirs(root: &std::path::Path) -> Vec<(&'static str, String)> {
+    let mut crates = Vec::new();
+    for tree in ["crates", "experimental"] {
+        let entries = std::fs::read_dir(root.join(tree)).expect("crate tree exists");
+        for entry in entries.flatten() {
+            if entry.path().join("Cargo.toml").is_file() {
+                crates.push((tree, entry.file_name().to_string_lossy().into_owned()));
+            }
+        }
+    }
+    crates.sort();
+    crates
+}
+
+#[test]
+fn t2_safety_forbid_unsafe_code_on_every_safe_crate() {
+    // The crates are discovered, not listed: a hand-kept list of eight once left most of
+    // the workspace unchecked.
+    let root = find_repo_root();
+    let crates = workspace_crate_dirs(&root);
+    assert!(
+        crates.len() >= 20,
+        "crate discovery found only {}",
+        crates.len()
+    );
+    let mut checked = 0usize;
+
+    for (tree, crate_name) in &crates {
+        if UNSAFE_ALLOWED_CRATES.contains(&crate_name.as_str()) {
+            continue;
+        }
+        let crate_dir = root.join(tree).join(crate_name);
+        let src_dir = crate_dir.join("src");
+        let root_src = ["lib.rs", "main.rs"]
+            .iter()
+            .map(|f| src_dir.join(f))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("{tree}/{crate_name} has no src/lib.rs or src/main.rs"));
         assert!(
-            crate_forbids_unsafe_code(&root, &crate_dir, &root.join(rel_root)),
-            "crates/{crate_name} must enforce unsafe_code = \"forbid\" (via workspace lints or crate attribute)"
+            crate_forbids_unsafe_code(&root, &crate_dir, &root_src),
+            "{tree}/{crate_name} must enforce unsafe_code = \"forbid\" (via workspace lints or crate attribute)"
         );
 
-        let src_dir = crate_dir.join("src");
         for file in collect_rs_files(&src_dir) {
             let sf = scan_rust_source(&file);
             let prod = strip_cfg_test(&sf.tokens);
@@ -1242,7 +1268,95 @@ fn t2_safety_forbid_unsafe_code_on_all_8_safe_crates() {
                 sites
             );
         }
+        checked += 1;
     }
+    assert!(checked >= 18, "only {checked} crates were checked");
+}
+
+/// Identifier fragments that mark stand-in code. Outside test modules, the system must not
+/// contain mocks, fakes, dummies, stubs or simulated results.
+const STAND_IN_FRAGMENTS: [&str; 5] = ["mock", "fake", "dummy", "stub", "simulat"];
+/// Identifiers that contain a fragment for an unrelated reason.
+const STAND_IN_ALLOWED: [&str; 1] = [
+    // The Raspberry Pi firmware's `armstub` configuration key.
+    "armstub",
+];
+
+/// Identifiers in `tokens` that look like stand-in code, as `(line, identifier)`.
+fn stand_in_identifiers(tokens: &[crate::helpers::Tok]) -> Vec<(usize, String)> {
+    tokens
+        .iter()
+        .filter(|t| t.kind == TokKind::Ident)
+        .filter(|t| {
+            let lower = t.text.to_lowercase();
+            !STAND_IN_ALLOWED.contains(&lower.as_str())
+                && STAND_IN_FRAGMENTS.iter().any(|f| lower.contains(f))
+        })
+        .map(|t| (t.line, t.text.clone()))
+        .collect()
+}
+
+#[test]
+fn t2_integrity_no_stand_in_code_outside_test_modules() {
+    let root = find_repo_root();
+    let mut dirs: Vec<std::path::PathBuf> = workspace_crate_dirs(&root)
+        .into_iter()
+        .map(|(tree, name)| root.join(tree).join(name).join("src"))
+        .collect();
+    dirs.push(root.join("xtask/src"));
+
+    let mut violations = Vec::new();
+    let mut files = 0usize;
+    for dir in dirs {
+        for file in collect_rs_files(&dir) {
+            files += 1;
+            let sf = scan_rust_source(&file);
+            let prod = strip_cfg_test(&sf.tokens);
+            for (line, ident) in stand_in_identifiers(&prod) {
+                violations.push(format!("{}:{line}: `{ident}`", file.display()));
+            }
+        }
+    }
+    assert!(files >= 60, "the scan covered only {files} files");
+    assert!(
+        violations.is_empty(),
+        "stand-in code outside test modules:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn t2_integrity_the_stand_in_scan_finds_what_it_looks_for() {
+    use crate::helpers::Tok;
+    let ident = |text: &str, line: usize| Tok {
+        kind: TokKind::Ident,
+        text: text.to_string(),
+        line,
+    };
+    let tokens = [
+        ident("fn", 1),
+        ident("read_sensor", 1),
+        ident("mock_success", 2),
+        ident("FakeDevice", 3),
+        ident("DUMMY_REPLY", 4),
+        ident("armstub", 5),
+        ident("simulated_latency", 6),
+        Tok {
+            kind: TokKind::Punct,
+            text: "mock".to_string(),
+            line: 7,
+        },
+    ];
+    let found = stand_in_identifiers(&tokens);
+    assert_eq!(
+        found,
+        vec![
+            (2, "mock_success".to_string()),
+            (3, "FakeDevice".to_string()),
+            (4, "DUMMY_REPLY".to_string()),
+            (6, "simulated_latency".to_string()),
+        ]
+    );
 }
 
 #[test]
@@ -1359,9 +1473,10 @@ fn t2_safety_user_rt_sync_unsafe_cell_removed_and_paging_reduced() {
         "crates/user-rt/src/lib.rs still references SyncUnsafeCell / sync_unsafe_cell"
     );
     let user_rt_unsafe = find_unsafe_sites(&user_rt_prod);
+    // The fifth site is `dma_map_page`, the typed view of a non-cacheable DMA page.
     assert!(
-        user_rt_unsafe.len() <= 4,
-        "expected <= 4 unsafe sites in user-rt, found {} at lines {:?}",
+        user_rt_unsafe.len() <= 5,
+        "expected <= 5 unsafe sites in user-rt, found {} at lines {:?}",
         user_rt_unsafe.len(),
         user_rt_unsafe
     );

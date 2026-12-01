@@ -6,6 +6,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use newos_abi::SysError;
+use newos_abi::dma::DmaPage;
 use smoltcp::phy::{
     Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken,
 };
@@ -51,6 +52,14 @@ const NSR_IDLE: u32 = 1 << 2;
 // IEEE 802.3 Clause 22 MDIO constants (BCM54213PE PHY on Raspberry Pi 5 is at address 1)
 pub const RPI5_PHY_ADDR: u8 = 1;
 pub const MII_BMSR: u8 = 0x01;
+/// Autonegotiation advertisement register.
+pub const MII_ADVERTISE: u8 = 0x04;
+/// Link partner ability register.
+pub const MII_LPA: u8 = 0x05;
+/// 1000BASE-T control register.
+pub const MII_CTRL1000: u8 = 0x09;
+/// 1000BASE-T status register.
+pub const MII_STAT1000: u8 = 0x0A;
 pub const BMSR_LSTATUS: u16 = 1 << 2;
 const MAN_CLAUSE22_READ: u32 = (1 << 30) | (0b10 << 28) | (0b10 << 16);
 
@@ -133,27 +142,76 @@ where
     })
 }
 
-#[repr(C)]
-struct GemDesc64 {
-    addr_lo: AtomicU32,
-    ctrl: AtomicU32,
-    addr_hi: AtomicU32,
-    reserved: AtomicU32,
+/// 32-bit words in one 64-bit-addressing descriptor: address low, control, address high,
+/// reserved.
+const DESC_WORDS: usize = 4;
+/// First word of the transmit ring within the ring page; the receive ring starts at word 0.
+const TX_RING_FIRST_WORD: usize = RING_SIZE * DESC_WORDS;
+
+const _: () = assert!(2 * RING_SIZE * DESC_WORDS <= newos_abi::dma::DMA_PAGE_WORDS);
+
+/// One descriptor ring laid out over the words of a [`DmaPage`].
+#[derive(Clone, Copy)]
+struct Ring<'a> {
+    page: &'a DmaPage,
+    first_word: usize,
 }
 
-impl GemDesc64 {
-    const fn new() -> Self {
-        Self {
-            addr_lo: AtomicU32::new(0),
-            ctrl: AtomicU32::new(0),
-            addr_hi: AtomicU32::new(0),
-            reserved: AtomicU32::new(0),
+impl<'a> Ring<'a> {
+    /// Descriptor `index` (taken modulo the ring size).
+    const fn desc(self, index: usize) -> Desc<'a> {
+        Desc {
+            page: self.page,
+            base: self.first_word + (index % RING_SIZE) * DESC_WORDS,
         }
     }
 }
 
-#[repr(C, align(4096))]
-struct GemDescRing([GemDesc64; RING_SIZE]);
+/// The receive descriptor ring in `page`.
+const fn rx_ring(page: &DmaPage) -> Ring<'_> {
+    Ring {
+        page,
+        first_word: 0,
+    }
+}
+
+/// The transmit descriptor ring in `page`.
+const fn tx_ring(page: &DmaPage) -> Ring<'_> {
+    Ring {
+        page,
+        first_word: TX_RING_FIRST_WORD,
+    }
+}
+
+/// One descriptor: four consecutive words of the ring page.
+#[derive(Clone, Copy)]
+struct Desc<'a> {
+    page: &'a DmaPage,
+    base: usize,
+}
+
+impl<'a> Desc<'a> {
+    /// The descriptor's first word, whose address is the descriptor's address.
+    const fn word(self) -> &'a AtomicU32 {
+        &self.page.0[self.base]
+    }
+
+    const fn addr_lo(self) -> &'a AtomicU32 {
+        &self.page.0[self.base]
+    }
+
+    const fn ctrl(self) -> &'a AtomicU32 {
+        &self.page.0[self.base + 1]
+    }
+
+    const fn addr_hi(self) -> &'a AtomicU32 {
+        &self.page.0[self.base + 2]
+    }
+
+    const fn reserved(self) -> &'a AtomicU32 {
+        &self.page.0[self.base + 3]
+    }
+}
 
 #[repr(C, align(2048))]
 struct GemPacketBuf([AtomicU64; PKT_BUF_WORDS]);
@@ -206,8 +264,8 @@ impl GemPacketBuf {
 
 /// Static 64-bit DMA descriptor rings & packet buffers for RP1 Cadence GEM.
 pub struct GemDma {
-    rx_ring: GemDescRing,
-    tx_ring: GemDescRing,
+    /// Descriptor rings used when the caller supplies no non-cacheable page.
+    ring_page: DmaPage,
     rx_bufs: [GemPacketBuf; RING_SIZE],
     tx_bufs: [GemPacketBuf; RING_SIZE],
 }
@@ -233,11 +291,60 @@ impl GemDma {
     #[allow(clippy::large_stack_arrays)]
     pub const fn new() -> Self {
         Self {
-            rx_ring: GemDescRing([const { GemDesc64::new() }; RING_SIZE]),
-            tx_ring: GemDescRing([const { GemDesc64::new() }; RING_SIZE]),
+            ring_page: DmaPage::new(),
             rx_bufs: [const { GemPacketBuf::new() }; RING_SIZE],
             tx_bufs: [const { GemPacketBuf::new() }; RING_SIZE],
         }
+    }
+}
+
+impl<T: MmioDmaTransport> Drop for GemNetDevice<'_, T> {
+    /// Stop the receiver and transmitter so the controller no longer uses the rings.
+    fn drop(&mut self) {
+        let _ = self.transport.write32(REG_NCR, 0);
+    }
+}
+
+/// Speed and duplex an autonegotiated link settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkMode {
+    /// Link speed in Mbit/s: 1000, 100 or 10.
+    pub speed_mbps: u16,
+    /// Whether the link is full duplex.
+    pub full_duplex: bool,
+}
+
+/// Resolve the result of autonegotiation from the standard MII registers.
+///
+/// The registers are advertisement (4), link partner ability (5), 1000BASE-T control (9)
+/// and 1000BASE-T status (10). The best mode both ends offer wins, as in IEEE 802.3
+/// clause 28.
+#[must_use]
+pub const fn resolve_link_mode(adv: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> LinkMode {
+    const ADVERTISE_1000_FULL: u16 = 1 << 9;
+    const ADVERTISE_1000_HALF: u16 = 1 << 8;
+    const PARTNER_1000_FULL: u16 = 1 << 11;
+    const PARTNER_1000_HALF: u16 = 1 << 10;
+    const MODE_100_FULL: u16 = 1 << 8;
+    const MODE_100_HALF: u16 = 1 << 7;
+    const MODE_10_FULL: u16 = 1 << 6;
+
+    let common = adv & lpa;
+    let (speed_mbps, full_duplex) =
+        if (ctrl1000 & ADVERTISE_1000_FULL) != 0 && (stat1000 & PARTNER_1000_FULL) != 0 {
+            (1000, true)
+        } else if (ctrl1000 & ADVERTISE_1000_HALF) != 0 && (stat1000 & PARTNER_1000_HALF) != 0 {
+            (1000, false)
+        } else if (common & MODE_100_FULL) != 0 {
+            (100, true)
+        } else if (common & MODE_100_HALF) != 0 {
+            (100, false)
+        } else {
+            (10, (common & MODE_10_FULL) != 0)
+        };
+    LinkMode {
+        speed_mbps,
+        full_duplex,
     }
 }
 
@@ -245,8 +352,9 @@ impl GemDma {
 pub struct GemNetDevice<'a, T: MmioDmaTransport> {
     transport: T,
     dma: &'a GemDma,
-    /// When `RingCoherency::Coherent`, `rx_ring`/`tx_ring` live in Normal Non-Cacheable DMA
-    /// memory (`DmaMap` with `DMA_FLAG_NON_CACHEABLE`), skipping descriptor cache maintenance (`H4`).
+    /// Page holding both descriptor rings: the caller's non-cacheable page
+    /// (`RingCoherency::Coherent`, no cache maintenance) or the cacheable one inside `dma`.
+    rings: &'a DmaPage,
     ring_coherency: RingCoherency,
     rx_idx: usize,
     tx_idx: usize,
@@ -266,32 +374,50 @@ impl<T: MmioDmaTransport> core::fmt::Debug for GemNetDevice<'_, T> {
     }
 }
 
-impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
+impl<T: MmioDmaTransport> GemNetDevice<'_, T> {
     /// Initialize Cadence GEM with non-coherent DMA descriptor rings (explicit cache maintenance).
     ///
-    /// # Errors
-    ///
-    /// Returns [`NetError::MmioFailed`] or [`NetError::DmaTranslateFailed`] if register programming
-    /// or DMA physical address translation fails.
-    pub fn init(transport: T, info: GemInfo, dma: &'a GemDma) -> Result<Self, NetError> {
-        Self::init_inner(transport, info, dma, RingCoherency::NonCoherent)
-    }
-
-    /// Initialize Cadence GEM with hardware-coherent / Normal Non-Cacheable descriptor rings (`H4`),
-    /// eliminating shared-cache-line descriptor overwrite hazards on non-coherent ARM64 DMA.
+    /// The controller writes into `dma` for as long as it runs, so the memory must be
+    /// `'static`. Dropping the driver stops the receiver and transmitter.
     ///
     /// # Errors
     ///
     /// Returns [`NetError::MmioFailed`] or [`NetError::DmaTranslateFailed`] if register programming
     /// or DMA physical address translation fails.
-    pub fn init_coherent(transport: T, info: GemInfo, dma: &'a GemDma) -> Result<Self, NetError> {
-        Self::init_inner(transport, info, dma, RingCoherency::Coherent)
+    pub fn init(transport: T, info: GemInfo, dma: &'static GemDma) -> Result<Self, NetError> {
+        Self::init_inner(
+            transport,
+            info,
+            dma,
+            &dma.ring_page,
+            RingCoherency::NonCoherent,
+        )
     }
 
+    /// Initialize Cadence GEM with its descriptor rings in `rings`, a page the caller has
+    /// mapped Normal Non-Cacheable. The controller and the driver then always see each other's
+    /// descriptor updates, with no cache maintenance and no shared-cache-line hazard. Packet
+    /// buffers stay in `dma` and are still cleaned and invalidated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::MmioFailed`] or [`NetError::DmaTranslateFailed`] if register programming
+    /// or DMA physical address translation fails.
+    pub fn init_coherent(
+        transport: T,
+        info: GemInfo,
+        dma: &'static GemDma,
+        rings: &'static DmaPage,
+    ) -> Result<Self, NetError> {
+        Self::init_inner(transport, info, dma, rings, RingCoherency::Coherent)
+    }
+
+    #[allow(clippy::too_many_lines)] // The controller bring-up sequence, in datasheet order.
     fn init_inner(
         transport: T,
         info: GemInfo,
-        dma: &'a GemDma,
+        dma: &'static GemDma,
+        rings: &'static DmaPage,
         ring_coherency: RingCoherency,
     ) -> Result<Self, NetError> {
         // 1. Disable RX/TX & mask interrupts while configuring DMA rings
@@ -324,43 +450,56 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
             .map_err(NetError::MmioFailed)?;
 
         // 4. Populate 64-bit RX descriptors (owned by GEM hardware: RX_USED = 0)
-        for i in 0..RING_SIZE {
+        for (i, buf) in dma.rx_bufs.iter().enumerate() {
             let phys = transport
-                .virt_to_phys(&dma.rx_bufs[i])
+                .virt_to_phys(buf)
                 .map_err(NetError::DmaTranslateFailed)?;
             let wrap = if i + 1 == RING_SIZE { RX_WRAP } else { 0 };
-            dma.rx_ring.0[i]
-                .addr_hi
+            rx_ring(rings)
+                .desc(i)
+                .addr_hi()
                 .store(phys_hi32(phys), Ordering::Relaxed);
-            dma.rx_ring.0[i].ctrl.store(0, Ordering::Relaxed);
-            dma.rx_ring.0[i].reserved.store(0, Ordering::Relaxed);
-            dma.rx_ring.0[i]
-                .addr_lo
+            rx_ring(rings).desc(i).ctrl().store(0, Ordering::Relaxed);
+            rx_ring(rings)
+                .desc(i)
+                .reserved()
+                .store(0, Ordering::Relaxed);
+            rx_ring(rings)
+                .desc(i)
+                .addr_lo()
                 .store((phys_lo32(phys) & !0x3) | wrap, Ordering::Release);
         }
 
         // 5. Populate 64-bit TX descriptors (owned by CPU initially: TX_USED = 1)
-        for i in 0..RING_SIZE {
+        for (i, buf) in dma.tx_bufs.iter().enumerate() {
             let phys = transport
-                .virt_to_phys(&dma.tx_bufs[i])
+                .virt_to_phys(buf)
                 .map_err(NetError::DmaTranslateFailed)?;
             let wrap = if i + 1 == RING_SIZE { TX_WRAP } else { 0 };
-            dma.tx_ring.0[i]
-                .addr_lo
+            tx_ring(rings)
+                .desc(i)
+                .addr_lo()
                 .store(phys_lo32(phys), Ordering::Relaxed);
-            dma.tx_ring.0[i]
-                .addr_hi
+            tx_ring(rings)
+                .desc(i)
+                .addr_hi()
                 .store(phys_hi32(phys), Ordering::Relaxed);
-            dma.tx_ring.0[i].reserved.store(0, Ordering::Relaxed);
-            dma.tx_ring.0[i]
-                .ctrl
+            tx_ring(rings)
+                .desc(i)
+                .reserved()
+                .store(0, Ordering::Relaxed);
+            tx_ring(rings)
+                .desc(i)
+                .ctrl()
                 .store(TX_USED | wrap, Ordering::Release);
         }
         fence(Ordering::SeqCst);
         // Flush initial DMA descriptor rings & invalidate RX packet buffers for non-coherent RP1 DMA.
         if ring_coherency.needs_cache_maintenance() {
-            let _ = transport.dma_clean(&dma.rx_ring);
-            let _ = transport.dma_clean(&dma.tx_ring);
+            for i in 0..RING_SIZE {
+                let _ = transport.dma_clean(rx_ring(rings).desc(i).word());
+                let _ = transport.dma_clean(tx_ring(rings).desc(i).word());
+            }
             for buf in &dma.rx_bufs {
                 let _ = transport.dma_invalidate(buf);
             }
@@ -368,10 +507,10 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
 
         // 6. Program 64-bit RX and TX ring base addresses
         let rx_ring_phys = transport
-            .virt_to_phys(&dma.rx_ring)
+            .virt_to_phys(rx_ring(rings).desc(0).word())
             .map_err(NetError::DmaTranslateFailed)?;
         let tx_ring_phys = transport
-            .virt_to_phys(&dma.tx_ring)
+            .virt_to_phys(tx_ring(rings).desc(0).word())
             .map_err(NetError::DmaTranslateFailed)?;
         transport
             .write32(REG_RBQP, phys_lo32(rx_ring_phys))
@@ -388,10 +527,13 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
 
         // 7. Preserve firmware PHY/RGMII config in NCFGR while enabling Full-Duplex + Gigabit + FCS strip + RX CSUM offload
         let prev_ncfgr = transport.read32(REG_NCFGR).unwrap_or(0);
-        let _ = transport.write32(REG_NCFGR, prev_ncfgr | NCFGR_RXCOEN);
         // Enable RX/TX completion interrupts for IRQ-driven EL0 `net-pd` wakeup
         let _ = transport.write32(REG_IER, ISR_RCOMP | ISR_TCOMP);
-        let ncfgr = prev_ncfgr | NCFGR_SPD | NCFGR_FD | NCFGR_GIGE | NCFGR_RFCS;
+        // Gigabit is selected by the gigabit bit alone; the 100 Mbit/s bit stays clear so the
+        // value matches what `sync_link_mode` writes for a gigabit link.
+        // The receive checksum bit must be part of the final value: writing it first and
+        // then a value without it switches the offload straight back off.
+        let ncfgr = (prev_ncfgr & !NCFGR_SPD) | NCFGR_FD | NCFGR_GIGE | NCFGR_RFCS | NCFGR_RXCOEN;
         transport
             .write32(REG_NCFGR, ncfgr)
             .map_err(NetError::MmioFailed)?;
@@ -404,6 +546,7 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
         let dev = Self {
             transport,
             dma,
+            rings,
             ring_coherency,
             rx_idx: 0,
             tx_idx: 0,
@@ -454,6 +597,41 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
         Ok((bmsr & BMSR_LSTATUS) != 0)
     }
 
+    /// Set the MAC's speed and duplex to what the PHY negotiated. Returns `None`, and leaves
+    /// the MAC alone, while the link is down.
+    ///
+    /// Initialization configures 1 Gbit/s full duplex; on a slower link the MAC must follow
+    /// the PHY or no frame gets through.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`SysError`] from the MDIO bus or the MAC registers.
+    pub fn sync_link_mode(&self, phy_addr: u8) -> Result<Option<LinkMode>, SysError> {
+        if !self.phy_link_up(phy_addr)? {
+            return Ok(None);
+        }
+        let mode = resolve_link_mode(
+            self.mdio_read(phy_addr, MII_ADVERTISE)?,
+            self.mdio_read(phy_addr, MII_LPA)?,
+            self.mdio_read(phy_addr, MII_CTRL1000)?,
+            self.mdio_read(phy_addr, MII_STAT1000)?,
+        );
+        let current = self.transport.read32(REG_NCFGR)?;
+        let mut wanted = current & !(NCFGR_SPD | NCFGR_FD | NCFGR_GIGE);
+        match mode.speed_mbps {
+            1000 => wanted |= NCFGR_GIGE,
+            100 => wanted |= NCFGR_SPD,
+            _ => {}
+        }
+        if mode.full_duplex {
+            wanted |= NCFGR_FD;
+        }
+        if wanted != current {
+            self.transport.write32(REG_NCFGR, wanted)?;
+        }
+        Ok(Some(mode))
+    }
+
     /// Acknowledge and clear pending Cadence GEM RX/TX interrupt status bits.
     pub fn ack_interrupts(&self) {
         let _ = self.transport.read32(REG_ISR);
@@ -462,15 +640,15 @@ impl<'a, T: MmioDmaTransport> GemNetDevice<'a, T> {
 
 fn wait_tx_slot_ready<T: MmioDmaTransport>(
     transport: &T,
-    dma: &GemDma,
+    rings: &DmaPage,
     ring_coherency: RingCoherency,
     slot: usize,
 ) -> bool {
     for _ in 0..100_000u32 {
         if ring_coherency.needs_cache_maintenance() {
-            let _ = transport.dma_invalidate(&dma.tx_ring.0[slot]);
+            let _ = transport.dma_invalidate(tx_ring(rings).desc(slot).word());
         }
-        if (dma.tx_ring.0[slot].ctrl.load(Ordering::Acquire) & TX_USED) != 0 {
+        if (tx_ring(rings).desc(slot).ctrl().load(Ordering::Acquire) & TX_USED) != 0 {
             return true;
         }
         core::hint::spin_loop();
@@ -486,7 +664,7 @@ impl<T: MmioDmaTransport> crate::IrqAckDevice for GemNetDevice<'_, T> {
 
 pub struct GemRxToken<'a> {
     buf: &'a GemPacketBuf,
-    desc: &'a GemDesc64,
+    desc: Desc<'a>,
     frame_len: usize,
 }
 
@@ -503,8 +681,10 @@ impl Drop for GemRxToken<'_> {
         // Recycle RX descriptor back to GEM hardware by clearing RX_USED (bit 0).
         // Executed in `Drop` so descriptor ownership is returned even if `consume()` is skipped or unwinds.
         fence(Ordering::SeqCst);
-        let prev = self.desc.addr_lo.load(Ordering::Relaxed);
-        self.desc.addr_lo.store(prev & !RX_USED, Ordering::Release);
+        let prev = self.desc.addr_lo().load(Ordering::Relaxed);
+        self.desc
+            .addr_lo()
+            .store(prev & !RX_USED, Ordering::Release);
     }
 }
 
@@ -523,6 +703,7 @@ impl RxToken for GemRxToken<'_> {
 pub struct GemTxToken<'a, T: MmioDmaTransport> {
     transport: &'a T,
     dma: &'a GemDma,
+    rings: &'a DmaPage,
     ring_coherency: RingCoherency,
     tx_idx: &'a mut usize,
     tx_packets: &'a mut u64,
@@ -543,7 +724,7 @@ impl<T: MmioDmaTransport> GemTxToken<'_, T> {
         let slot = *self.tx_idx;
         // Wait (bounded) until the hardware sets `TX_USED` on this descriptor so we never
         // overwrite a TX buffer while DMA still owns it (`M9`).
-        if !wait_tx_slot_ready(self.transport, self.dma, self.ring_coherency, slot) {
+        if !wait_tx_slot_ready(self.transport, self.rings, self.ring_coherency, slot) {
             return;
         }
         self.dma.tx_bufs[slot].write_bytes(&frame[..len]);
@@ -556,12 +737,16 @@ impl<T: MmioDmaTransport> GemTxToken<'_, T> {
         }
         let len_u32 = u32::try_from(len).unwrap_or(PKT_BUF_SIZE_U32);
         // Clear TX_USED (bit 31) and set TX_LAST + length so GEM transmits the frame.
-        self.dma.tx_ring.0[slot]
-            .ctrl
+        tx_ring(self.rings)
+            .desc(slot)
+            .ctrl()
             .store(len_u32 | TX_LAST | wrap, Ordering::Release);
         fence(Ordering::SeqCst);
         if self.ring_coherency.needs_cache_maintenance()
-            && self.transport.dma_clean(&self.dma.tx_ring.0[slot]).is_err()
+            && self
+                .transport
+                .dma_clean(tx_ring(self.rings).desc(slot).word())
+                .is_err()
         {
             return;
         }
@@ -601,28 +786,30 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
         let _ = self.transport.read32(REG_ISR);
         let prev_slot = (self.rx_idx + RING_SIZE - 1) % RING_SIZE;
         if self.ring_coherency.needs_cache_maintenance() {
-            let _ = self.transport.dma_clean(&self.dma.rx_ring.0[prev_slot]);
+            let _ = self
+                .transport
+                .dma_clean(rx_ring(self.rings).desc(prev_slot).word());
         }
 
         fence(Ordering::SeqCst);
         let slot = self.rx_idx;
-        let desc = &self.dma.rx_ring.0[slot];
+        let desc = rx_ring(self.rings).desc(slot);
         if self.ring_coherency.needs_cache_maintenance() {
-            let _ = self.transport.dma_invalidate(desc);
+            let _ = self.transport.dma_invalidate(desc.word());
         }
-        let addr_lo = desc.addr_lo.load(Ordering::Acquire);
+        let addr_lo = desc.addr_lo().load(Ordering::Acquire);
         if (addr_lo & RX_USED) == 0 {
             return None;
         }
-        let ctrl = desc.ctrl.load(Ordering::Acquire);
+        let ctrl = desc.ctrl().load(Ordering::Acquire);
         let frame_len = (ctrl & RX_LEN_MASK) as usize;
         self.rx_idx = (slot + 1) % RING_SIZE;
         self.rx_packets += 1;
 
         if frame_len == 0 || frame_len > PKT_BUF_SIZE {
-            desc.addr_lo.store(addr_lo & !RX_USED, Ordering::Release);
+            desc.addr_lo().store(addr_lo & !RX_USED, Ordering::Release);
             if self.ring_coherency.needs_cache_maintenance() {
-                let _ = self.transport.dma_clean(desc);
+                let _ = self.transport.dma_clean(desc.word());
             }
             return None;
         }
@@ -639,6 +826,7 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
         let tx = GemTxToken {
             transport: &self.transport,
             dma: self.dma,
+            rings: self.rings,
             ring_coherency: self.ring_coherency,
             tx_idx: &mut self.tx_idx,
             tx_packets: &mut self.tx_packets,
@@ -649,9 +837,14 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         let slot = self.tx_idx;
         if self.ring_coherency.needs_cache_maintenance() {
-            let _ = self.transport.dma_invalidate(&self.dma.tx_ring.0[slot]);
+            let _ = self
+                .transport
+                .dma_invalidate(tx_ring(self.rings).desc(slot).word());
         }
-        let ctrl = self.dma.tx_ring.0[slot].ctrl.load(Ordering::Acquire);
+        let ctrl = tx_ring(self.rings)
+            .desc(slot)
+            .ctrl()
+            .load(Ordering::Acquire);
         if (ctrl & TX_USED) == 0 {
             // Descriptor still in flight
             return None;
@@ -659,6 +852,7 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
         Some(GemTxToken {
             transport: &self.transport,
             dma: self.dma,
+            rings: self.rings,
             ring_coherency: self.ring_coherency,
             tx_idx: &mut self.tx_idx,
             tx_packets: &mut self.tx_packets,
@@ -670,9 +864,11 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1500;
         let mut csum = ChecksumCapabilities::default();
-        csum.ipv4 = Checksum::None;
-        csum.tcp = Checksum::None;
-        csum.udp = Checksum::None;
+        // The MAC fills in checksums on transmit. On receive the stack still verifies them:
+        // the MAC's own check is not relied on to keep corrupt packets out.
+        csum.ipv4 = Checksum::Rx;
+        csum.tcp = Checksum::Rx;
+        csum.udp = Checksum::Rx;
         caps.checksum = csum;
         caps
     }
@@ -681,6 +877,14 @@ impl<T: MmioDmaTransport> Device for GemNetDevice<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Device memory must outlive the device, so each test owns a `static` block.
+    static TEST_RING_PAGE: DmaPage = DmaPage::new();
+    static TEST_DMA_DROP: GemDma = GemDma::new();
+    static TEST_DMA_1: GemDma = GemDma::new();
+    static TEST_DMA_2: GemDma = GemDma::new();
+    static TEST_DMA_3: GemDma = GemDma::new();
+    static TEST_DMA_4: GemDma = GemDma::new();
 
     struct MockGemTransport {
         mid: u32,
@@ -734,9 +938,247 @@ mod tests {
         assert_eq!(info2.mac, [0xDC, 0xA6, 0x32, 0x11, 0x22, 0x33]);
     }
 
+    /// MAC and PHY register model: remembers `NCFGR` and answers MDIO reads per register.
+    struct LinkMock {
+        ncfgr: AtomicU32,
+        ncfgr_writes: AtomicU32,
+        ncr: AtomicU32,
+        mdio_reg: AtomicU32,
+        phy: [u16; 32],
+    }
+
+    impl LinkMock {
+        fn new(phy: [u16; 32]) -> Self {
+            Self {
+                ncfgr: AtomicU32::new(0),
+                ncfgr_writes: AtomicU32::new(0),
+                ncr: AtomicU32::new(0),
+                mdio_reg: AtomicU32::new(0),
+                phy,
+            }
+        }
+    }
+
+    impl MmioDmaTransport for &LinkMock {
+        fn read32(&self, offset: u64) -> Result<u32, SysError> {
+            match offset {
+                REG_MID => Ok(0x0007_0109),
+                REG_NSR => Ok(NSR_IDLE),
+                REG_NCFGR => Ok(self.ncfgr.load(Ordering::Relaxed)),
+                REG_MAN => {
+                    let reg = self.mdio_reg.load(Ordering::Relaxed) as usize;
+                    Ok(u32::from(self.phy.get(reg).copied().unwrap_or(0)))
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn write32(&self, offset: u64, val: u32) -> Result<(), SysError> {
+            match offset {
+                REG_NCFGR => {
+                    self.ncfgr.store(val, Ordering::Relaxed);
+                    self.ncfgr_writes.fetch_add(1, Ordering::Relaxed);
+                }
+                REG_MAN => self.mdio_reg.store((val >> 18) & 0x1F, Ordering::Relaxed),
+                REG_NCR => self.ncr.store(val, Ordering::Relaxed),
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn virt_to_phys<T>(&self, r: &T) -> Result<u64, SysError> {
+            Ok(core::ptr::from_ref::<T>(r) as usize as u64)
+        }
+    }
+
+    fn phy_registers(up: bool, adv: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> [u16; 32] {
+        let mut phy = [0u16; 32];
+        phy[usize::from(MII_BMSR)] = if up { BMSR_LSTATUS } else { 0 };
+        phy[usize::from(MII_ADVERTISE)] = adv;
+        phy[usize::from(MII_LPA)] = lpa;
+        phy[usize::from(MII_CTRL1000)] = ctrl1000;
+        phy[usize::from(MII_STAT1000)] = stat1000;
+        phy
+    }
+
+    const TEST_INFO: GemInfo = GemInfo {
+        module_id: 0x0007_0109,
+        revision: 0x0109,
+        mac: [0x02, 0x5E, 0x14, 0x00, 0x05, 0x16],
+    };
+
+    #[test]
+    fn dropping_the_driver_stops_the_controller() {
+        let dma: &'static GemDma = &TEST_DMA_DROP;
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
+        let running = mock.ncr.load(Ordering::Relaxed);
+        assert_ne!(running & NCR_RXEN, 0);
+        assert_ne!(running & NCR_TXEN, 0);
+        drop(dev);
+        assert_eq!(mock.ncr.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_two_rings_do_not_overlap_and_descriptors_are_four_words() {
+        let page = DmaPage::new();
+        for i in 0..RING_SIZE {
+            let tag = u32::try_from(i).expect("small");
+            rx_ring(&page)
+                .desc(i)
+                .addr_lo()
+                .store(0x1000 + tag, Ordering::Relaxed);
+            rx_ring(&page)
+                .desc(i)
+                .ctrl()
+                .store(0x2000 + tag, Ordering::Relaxed);
+            rx_ring(&page)
+                .desc(i)
+                .addr_hi()
+                .store(0x3000 + tag, Ordering::Relaxed);
+            rx_ring(&page)
+                .desc(i)
+                .reserved()
+                .store(0x4000 + tag, Ordering::Relaxed);
+            tx_ring(&page)
+                .desc(i)
+                .addr_lo()
+                .store(0x5000 + tag, Ordering::Relaxed);
+            tx_ring(&page)
+                .desc(i)
+                .ctrl()
+                .store(0x6000 + tag, Ordering::Relaxed);
+            tx_ring(&page)
+                .desc(i)
+                .addr_hi()
+                .store(0x7000 + tag, Ordering::Relaxed);
+            tx_ring(&page)
+                .desc(i)
+                .reserved()
+                .store(0x8000 + tag, Ordering::Relaxed);
+        }
+        for i in 0..RING_SIZE {
+            let tag = u32::try_from(i).expect("small");
+            // The layout the controller expects: word order within a descriptor, 16 bytes
+            // per descriptor, receive ring first.
+            for (word, base) in [0x1000u32, 0x2000, 0x3000, 0x4000].into_iter().enumerate() {
+                assert_eq!(page.0[i * 4 + word].load(Ordering::Relaxed), base + tag);
+            }
+            for (word, base) in [0x5000u32, 0x6000, 0x7000, 0x8000].into_iter().enumerate() {
+                assert_eq!(
+                    page.0[RING_SIZE * 4 + i * 4 + word].load(Ordering::Relaxed),
+                    base + tag
+                );
+            }
+        }
+        // Nothing beyond the two rings is touched.
+        assert!(
+            page.0[2 * RING_SIZE * 4..]
+                .iter()
+                .all(|w| w.load(Ordering::Relaxed) == 0)
+        );
+    }
+
+    #[test]
+    fn link_mode_is_the_best_mode_both_ends_offer() {
+        let mode = |speed_mbps, full_duplex| LinkMode {
+            speed_mbps,
+            full_duplex,
+        };
+        // Everything advertised on both ends.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0x0300, 0x0C00),
+            mode(1000, true)
+        );
+        // Gigabit advertised locally but the partner offers only half duplex gigabit.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0x0300, 0x0400),
+            mode(1000, false)
+        );
+        // The partner has no gigabit.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0x0300, 0),
+            mode(100, true)
+        );
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x0081, 0x0300, 0),
+            mode(100, false)
+        );
+        assert_eq!(resolve_link_mode(0x01E1, 0x0061, 0, 0), mode(10, true));
+        assert_eq!(resolve_link_mode(0x01E1, 0x0021, 0, 0), mode(10, false));
+        // Gigabit offered by the partner but not advertised locally.
+        assert_eq!(
+            resolve_link_mode(0x01E1, 0x01E1, 0, 0x0C00),
+            mode(100, true)
+        );
+    }
+
+    #[test]
+    fn receive_checksum_offload_stays_on_and_the_stack_still_verifies() {
+        let dma: &'static GemDma = &TEST_DMA_1;
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
+        let ncfgr = mock.ncfgr.load(Ordering::Relaxed);
+        assert_ne!(
+            ncfgr & NCFGR_RXCOEN,
+            0,
+            "the final NCFGR value keeps RX checksum on"
+        );
+        assert_ne!(ncfgr & NCFGR_RFCS, 0);
+        let caps = dev.capabilities();
+        assert!(caps.checksum.ipv4.rx());
+        assert!(caps.checksum.tcp.rx());
+        assert!(caps.checksum.udp.rx());
+        assert!(
+            !caps.checksum.tcp.tx(),
+            "transmit checksums are left to the MAC"
+        );
+    }
+
+    #[test]
+    fn the_mac_follows_the_speed_the_phy_negotiated() {
+        let dma: &'static GemDma = &TEST_DMA_2;
+        // A 100 Mbit/s full-duplex link.
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
+        assert_ne!(mock.ncfgr.load(Ordering::Relaxed) & NCFGR_GIGE, 0);
+        assert_eq!(
+            dev.sync_link_mode(RPI5_PHY_ADDR),
+            Ok(Some(LinkMode {
+                speed_mbps: 100,
+                full_duplex: true
+            }))
+        );
+        let ncfgr = mock.ncfgr.load(Ordering::Relaxed);
+        assert_eq!(ncfgr & NCFGR_GIGE, 0);
+        assert_ne!(ncfgr & NCFGR_SPD, 0);
+        assert_ne!(ncfgr & NCFGR_FD, 0);
+        assert_ne!(ncfgr & NCFGR_RXCOEN, 0, "unrelated bits are kept");
+
+        // A gigabit link needs no change after initialization.
+        let mock = LinkMock::new(phy_registers(true, 0x01E1, 0x01E1, 0x0300, 0x0C00));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
+        let writes = mock.ncfgr_writes.load(Ordering::Relaxed);
+        assert_eq!(
+            dev.sync_link_mode(RPI5_PHY_ADDR),
+            Ok(Some(LinkMode {
+                speed_mbps: 1000,
+                full_duplex: true
+            }))
+        );
+        assert_eq!(mock.ncfgr_writes.load(Ordering::Relaxed), writes);
+
+        // With the link down nothing is changed.
+        let mock = LinkMock::new(phy_registers(false, 0x01E1, 0x0021, 0, 0));
+        let dev = GemNetDevice::init(&mock, TEST_INFO, dma).expect("gem init");
+        let before = mock.ncfgr.load(Ordering::Relaxed);
+        assert_eq!(dev.sync_link_mode(RPI5_PHY_ADDR), Ok(None));
+        assert_eq!(mock.ncfgr.load(Ordering::Relaxed), before);
+    }
+
     #[test]
     fn gem_init_mdio_tx_rx_and_bad_length_drop() {
-        let dma = GemDma::new();
+        let dma: &'static GemDma = &TEST_DMA_3;
         let info = GemInfo {
             module_id: 0x0007_0109,
             revision: 0x0109,
@@ -746,7 +1188,7 @@ mod tests {
             mid: 0x0007_0109,
             phy_bmsr: BMSR_LSTATUS,
         };
-        let mut dev = GemNetDevice::init(transport, info, &dma).expect("gem init");
+        let mut dev = GemNetDevice::init(transport, info, dma).expect("gem init");
         assert_eq!(dev.capabilities().medium, Medium::Ethernet);
         assert_eq!(dev.phy_link_up(RPI5_PHY_ADDR), Ok(true));
 
@@ -758,20 +1200,34 @@ mod tests {
         tx.consume(64, |buf| buf.fill(0xAB));
 
         // Inject a zero-length RX descriptor -> dropped cleanly without panic
-        let old_addr0 = dma.rx_ring.0[0].addr_lo.load(Ordering::Relaxed);
-        dma.rx_ring.0[0].ctrl.store(0, Ordering::Relaxed);
-        dma.rx_ring.0[0]
-            .addr_lo
+        let old_addr0 = rx_ring(&dma.ring_page)
+            .desc(0)
+            .addr_lo()
+            .load(Ordering::Relaxed);
+        rx_ring(&dma.ring_page)
+            .desc(0)
+            .ctrl()
+            .store(0, Ordering::Relaxed);
+        rx_ring(&dma.ring_page)
+            .desc(0)
+            .addr_lo()
             .store(old_addr0 | RX_USED, Ordering::Release);
         assert!(dev.receive(Instant::ZERO).is_none());
 
         // Inject a valid 60-byte RX frame into slot 1 -> received cleanly
         let sample = [0x5Au8; 60];
         dma.rx_bufs[1].write_bytes(&sample);
-        let old_addr1 = dma.rx_ring.0[1].addr_lo.load(Ordering::Relaxed);
-        dma.rx_ring.0[1].ctrl.store(60, Ordering::Relaxed);
-        dma.rx_ring.0[1]
-            .addr_lo
+        let old_addr1 = rx_ring(&dma.ring_page)
+            .desc(1)
+            .addr_lo()
+            .load(Ordering::Relaxed);
+        rx_ring(&dma.ring_page)
+            .desc(1)
+            .ctrl()
+            .store(60, Ordering::Relaxed);
+        rx_ring(&dma.ring_page)
+            .desc(1)
+            .addr_lo()
             .store(old_addr1 | RX_USED, Ordering::Release);
         let (rx, _tx) = dev.receive(Instant::ZERO).expect("valid RX frame");
         rx.consume(|bytes| {
@@ -781,6 +1237,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // Fault injection at each register access in turn.
     fn gem_init_coherent_and_mmio_error_propagation() {
         struct CountingTransport {
             fail_mmio: bool,
@@ -819,7 +1276,7 @@ mod tests {
             }
         }
 
-        let dma = GemDma::new();
+        let dma: &'static GemDma = &TEST_DMA_4;
         let info = GemInfo {
             module_id: 0x0007_0109,
             revision: 0x0109,
@@ -833,7 +1290,7 @@ mod tests {
             cache_ops: AtomicU32::new(0),
         };
         assert_eq!(
-            GemNetDevice::init(&mmio_fail, info, &dma).err(),
+            GemNetDevice::init(&mmio_fail, info, dma).err(),
             Some(NetError::MmioFailed(SysError::InvalidCapability))
         );
 
@@ -844,7 +1301,7 @@ mod tests {
             cache_ops: AtomicU32::new(0),
         };
         assert_eq!(
-            GemNetDevice::init(&dma_fail, info, &dma).err(),
+            GemNetDevice::init(&dma_fail, info, dma).err(),
             Some(NetError::DmaTranslateFailed(SysError::InvalidArgument))
         );
 
@@ -854,22 +1311,58 @@ mod tests {
             fail_dma: false,
             cache_ops: AtomicU32::new(0),
         };
-        let mut dev = GemNetDevice::init_coherent(&ok_t, info, &dma).expect("coherent init");
+        let mut dev =
+            GemNetDevice::init_coherent(&ok_t, info, dma, &TEST_RING_PAGE).expect("coherent init");
         assert_eq!(ok_t.cache_ops.load(Ordering::Relaxed), 0);
 
-        let old_addr0 = dma.rx_ring.0[0].addr_lo.load(Ordering::Relaxed);
-        dma.rx_ring.0[0].ctrl.store(60, Ordering::Relaxed);
-        dma.rx_ring.0[0]
-            .addr_lo
+        let old_addr0 = rx_ring(&TEST_RING_PAGE)
+            .desc(0)
+            .addr_lo()
+            .load(Ordering::Relaxed);
+        rx_ring(&TEST_RING_PAGE)
+            .desc(0)
+            .ctrl()
+            .store(60, Ordering::Relaxed);
+        rx_ring(&TEST_RING_PAGE)
+            .desc(0)
+            .addr_lo()
             .store(old_addr0 | RX_USED, Ordering::Release);
         {
             let (_rx, _tx) = dev.receive(Instant::ZERO).expect("rx token");
             // Drop `_rx` without calling `consume()` -> RAII Drop must clear RX_USED!
         }
         assert_eq!(
-            dma.rx_ring.0[0].addr_lo.load(Ordering::Acquire) & RX_USED,
+            rx_ring(&TEST_RING_PAGE)
+                .desc(0)
+                .addr_lo()
+                .load(Ordering::Acquire)
+                & RX_USED,
             0
         );
         assert_eq!(ok_t.cache_ops.load(Ordering::Relaxed), 0);
+        // The rings live in the page that was passed in; the cacheable page inside `dma`
+        // was never written.
+        assert!(
+            dma.ring_page
+                .0
+                .iter()
+                .all(|w| w.load(Ordering::Relaxed) == 0)
+        );
+        assert_ne!(
+            tx_ring(&TEST_RING_PAGE)
+                .desc(0)
+                .ctrl()
+                .load(Ordering::Relaxed)
+                & TX_USED,
+            0
+        );
+        assert_ne!(
+            rx_ring(&TEST_RING_PAGE)
+                .desc(RING_SIZE - 1)
+                .addr_lo()
+                .load(Ordering::Relaxed)
+                & RX_WRAP,
+            0
+        );
     }
 }

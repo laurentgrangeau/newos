@@ -56,13 +56,16 @@ pub(super) const fn irq_table_index(irq: u16, controller: IrqController) -> Opti
     }
 }
 
-/// Unbind and mask any `IRQ_TABLE` entries whose `IrqHandler` capability is no longer live.
+/// Unbind and mask any `IRQ_TABLE` entries whose `IrqHandler` capability is no longer live, or
+/// whose target notification has no capability left. A binding must not outlive the
+/// notification it signals: the ID can be recycled for an unrelated object.
 /// Caller holds `IPC_STATE` (or invokes independently); `IRQ_TABLE` is a leaf lock.
 pub(super) fn cleanup_orphaned_irqs(ipc: &KernelIpcState) {
     let mut table = IRQ_TABLE.lock();
     for slot in table.iter_mut() {
         if let Some(binding) = *slot
-            && !ipc.has_live_irq_cap(binding.irq, binding.controller)
+            && (!ipc.has_live_irq_cap(binding.irq, binding.controller)
+                || !ipc.has_live_notif_cap(binding.notif_id))
         {
             *slot = None;
             match binding.controller {
@@ -122,6 +125,14 @@ pub fn dispatch_peripheral_spi(irq_id: u32) {
 pub extern "C" fn irq_el0_dispatch(frame: &mut TrapFrame) {
     let iar = gic::acknowledge();
     let irq_id = iar.map(|v| v & 0x3FF);
+    // Deliver the acknowledged peripheral interrupt first, whatever the timer state: the
+    // acknowledge has already consumed an edge-triggered interrupt, so skipping the dispatch
+    // here would lose it.
+    if let Some(id) = irq_id
+        && (32..1020).contains(&id)
+    {
+        dispatch_peripheral_spi(id);
+    }
     if (read_cntv_ctl() & CNTV_CTL_ISTATUS) != 0 {
         let interval = TIMER_TICK_INTERVAL.load(Ordering::Acquire);
         arm_virtual_timer(interval);
@@ -144,10 +155,6 @@ pub extern "C" fn irq_el0_dispatch(frame: &mut TrapFrame) {
         if woke_idle {
             smp::wake_idle_aps();
         }
-    } else if let Some(id) = irq_id
-        && (32..1020).contains(&id)
-    {
-        dispatch_peripheral_spi(id);
     }
     if let Some(id) = iar {
         gic::end_of_interrupt(id);

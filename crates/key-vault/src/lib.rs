@@ -10,6 +10,8 @@
 //! - Strict FIPS 204 context domain separation:
 //!   - `CTX_KEX = b"newos-ssh-kex-v1"` for host KEX signing
 //!   - `CTX_USERAUTH = b"newos-ssh-userauth-v1"` for client `authorized_keys` verification
+//! - Every exchange hash is derived inside the vault from a nonce it draws for that handshake,
+//!   so a recorded handshake can never be replayed against it and no replay history is kept.
 //! - Single-use `pending_session_id` binding & consumption to prevent userauth replay.
 //! - Rate-limited `sign_kex_hash` and `<= 64 B` capped `get_random_u64` per KEX window.
 
@@ -17,16 +19,14 @@ use ml_dsa::{
     B32, EncodedSignature, EncodedVerifyingKey, Keypair, MlDsa87, Signature, SigningKey,
     VerifyingKey,
 };
-use newos_abi::sha3::sha3_512;
+use newos_abi::sha3::{KEX_NONCE_BYTES, kex_exchange_hash, sha3_512};
 use newos_abi::{auth_gate_ipc, key_ipc};
 use newos_rng::{ConditionedCsprng, EntropySource, RngError};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-/// FIPS 204 context string for host KEX exchange-hash signatures.
-pub const CTX_KEX: &[u8] = b"newos-ssh-kex-v1";
-/// FIPS 204 context string for client public-key userauth signatures.
-pub const CTX_USERAUTH: &[u8] = b"newos-ssh-userauth-v1";
+/// FIPS 204 context strings, shared with the protocol engine through `newos-abi`.
+pub use newos_abi::key_ipc::{CTX_KEX, CTX_USERAUTH};
 
 const CTX_KEX_LEN: u8 = 16;
 const _: () = assert!(CTX_KEX.len() == CTX_KEX_LEN as usize);
@@ -106,12 +106,6 @@ pub struct KeyVault<E: EntropySource> {
     host_pk: [u8; key_ipc::MLDSA87_PK_BYTES],
     authorized_keys: &'static [[u8; key_ipc::MLDSA87_PK_BYTES]],
     pending_session: Option<PendingSession>,
-    seen_session_hashes: [[u8; 64]; 64],
-    seen_session_count: usize,
-    seen_session_cursor: usize,
-    /// Unflushable 2048-bit (4-probe) Bloom filter over all signed exchange hashes since boot (`M12`).
-    /// Prevents a compromised `ssh-pd` from evicting a captured session hash by issuing >= 64 KEX calls.
-    seen_bloom: [u64; 32],
     last_sign_ms: Option<i64>,
     sign_tokens: u32,
     random_bytes_in_window: usize,
@@ -125,22 +119,23 @@ impl<E: EntropySource> core::fmt::Debug for KeyVault<E> {
             .field("host_pk_len", &self.host_pk.len())
             .field("authorized_keys_count", &self.authorized_keys.len())
             .field("has_pending_session", &self.pending_session.is_some())
-            .field("seen_session_count", &self.seen_session_count)
             .field("sign_tokens", &self.sign_tokens)
             .field("random_bytes_in_window", &self.random_bytes_in_window)
             .finish_non_exhaustive()
     }
 }
 
-#[inline]
-fn bloom_indices(hash64: &[u8; 64]) -> [(usize, u64); 4] {
-    let mut out = [(0usize, 0u64); 4];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let off = i * 4;
-        let idx = (u16::from_le_bytes([hash64[off], hash64[off + 1]]) as usize) & 2047;
-        *slot = (idx / 64, 1u64 << (idx % 64));
-    }
-    out
+/// Result of signing one key exchange.
+#[derive(Clone)]
+pub struct KexSignature {
+    /// ML-DSA-87 signature over [`Self::exchange_hash`] under [`CTX_KEX`].
+    pub signature: [u8; key_ipc::MLDSA87_SIG_BYTES],
+    /// Nonce the vault drew for this exchange. Sent to the peer so it can derive the same
+    /// exchange hash.
+    pub nonce: [u8; KEX_NONCE_BYTES],
+    /// `kex_exchange_hash(transcript_hash, nonce)`: the value that was signed, and the session
+    /// identifier user authentication must bind to.
+    pub exchange_hash: [u8; 64],
 }
 
 /// Token-bucket burst capacity and refill interval for KEX host signing (`H3`),
@@ -153,15 +148,11 @@ const MAX_AUTH_ATTEMPTS_PER_SESSION: u8 = 3;
 impl<E: EntropySource> Drop for KeyVault<E> {
     fn drop(&mut self) {
         self.pending_session = None;
-        for h in &mut self.seen_session_hashes {
-            h.zeroize();
-        }
-        self.seen_bloom.zeroize();
     }
 }
 
 impl<E: EntropySource> KeyVault<E> {
-    /// Initialize the vault from a hardware [`EntropySource`], fail-closed if NIST SP 800-90B
+    /// Initialize the vault from a hardware [`EntropySource`], fail-closed if SP 800-90B-style
     /// health checks fail, and generate an ephemeral ML-DSA-87 host keypair.
     ///
     /// # Errors
@@ -212,10 +203,6 @@ impl<E: EntropySource> KeyVault<E> {
             host_pk,
             authorized_keys,
             pending_session: None,
-            seen_session_hashes: [[0u8; 64]; 64],
-            seen_session_count: 0,
-            seen_session_cursor: 0,
-            seen_bloom: [0u64; 32],
             last_sign_ms: None,
             sign_tokens: SIGN_BUCKET_CAPACITY,
             random_bytes_in_window: 0,
@@ -271,22 +258,25 @@ impl<E: EntropySource> KeyVault<E> {
         Ok(out)
     }
 
-    /// Produce a **hedged** FIPS 204 ML-DSA-87 signature over the 64-byte `SHA3-512` exchange hash
-    /// `hash64` using domain context [`CTX_KEX`], rate-limited via `now_ms`.
+    /// Sign one key exchange, rate-limited via `now_ms`.
     ///
-    /// Rejects previously seen exchange hashes (`N6`) and records a single-use pending session
-    /// bound to `*hash64` for userauth replay protection.
+    /// The caller supplies the hash of the handshake transcript. The vault draws a fresh nonce,
+    /// derives the exchange hash from both (see [`kex_exchange_hash`]), and produces a
+    /// **hedged** FIPS 204 ML-DSA-87 signature over that exchange hash under [`CTX_KEX`]. It
+    /// records a single-use pending session bound to the exchange hash for user authentication.
+    ///
+    /// Because the exchange hash depends on a nonce only the vault chose, a caller cannot make
+    /// the vault sign, or open a session for, an exchange hash from an earlier handshake.
     ///
     /// # Errors
     ///
-    /// Returns [`VaultError::RateLimited`] if the token bucket is empty,
-    /// [`VaultError::SessionIdMismatch`] if `hash64` was already signed, or
-    /// [`VaultError::Rng`] if hedged signing randomness generation fails.
+    /// Returns [`VaultError::RateLimited`] if the token bucket is empty, or
+    /// [`VaultError::Rng`] if nonce or hedged signing randomness generation fails.
     pub fn sign_kex_hash(
         &mut self,
-        hash64: &[u8; 64],
+        transcript_hash: &[u8; 64],
         now_ms: i64,
-    ) -> Result<[u8; key_ipc::MLDSA87_SIG_BYTES], VaultError> {
+    ) -> Result<KexSignature, VaultError> {
         if let Some(prev_ms) = self.last_sign_ms {
             let elapsed = now_ms.saturating_sub(prev_ms);
             if elapsed >= SIGN_TOKEN_REFILL_MS {
@@ -305,19 +295,9 @@ impl<E: EntropySource> KeyVault<E> {
         }
         self.sign_tokens -= 1;
 
-        // Reject replayed exchange hashes via both exact recent history AND the unflushable
-        // per-boot 2048-bit Bloom filter (`M12`).
-        let mut seen = subtle::Choice::from(0u8);
-        for prev in &self.seen_session_hashes[..self.seen_session_count] {
-            seen |= prev.ct_eq(hash64);
-        }
-        let probes = bloom_indices(hash64);
-        let in_bloom = probes
-            .iter()
-            .all(|&(word, bit)| (self.seen_bloom[word] & bit) != 0);
-        if bool::from(seen) || in_bloom {
-            return Err(VaultError::SessionIdMismatch);
-        }
+        let mut nonce = [0u8; KEX_NONCE_BYTES];
+        self.csprng.fill_bytes(&mut nonce)?;
+        let exchange_hash = kex_exchange_hash(transcript_hash, &nonce);
 
         let mut rnd_bytes = [0u8; 32];
         self.csprng.fill_bytes(&mut rnd_bytes)?;
@@ -330,27 +310,23 @@ impl<E: EntropySource> KeyVault<E> {
         let sig = self
             .host_sk
             .expanded_key()
-            .sign_internal(&[&prefix, CTX_KEX, hash64], &rnd);
+            .sign_internal(&[&prefix, CTX_KEX, &exchange_hash], &rnd);
         rnd.zeroize();
 
         let encoded = sig.encode();
-        let mut out = [0u8; key_ipc::MLDSA87_SIG_BYTES];
-        out.copy_from_slice(encoded.as_slice());
+        let mut signature = [0u8; key_ipc::MLDSA87_SIG_BYTES];
+        signature.copy_from_slice(encoded.as_slice());
 
         self.pending_session = Some(PendingSession {
-            session_id: *hash64,
+            session_id: exchange_hash,
             auth_attempts: 0,
         });
-        self.seen_session_hashes[self.seen_session_cursor] = *hash64;
-        self.seen_session_cursor = (self.seen_session_cursor + 1) % self.seen_session_hashes.len();
-        if self.seen_session_count < self.seen_session_hashes.len() {
-            self.seen_session_count += 1;
-        }
-        for (word, bit) in probes {
-            self.seen_bloom[word] |= bit;
-        }
         self.random_bytes_in_window = 0;
-        Ok(out)
+        Ok(KexSignature {
+            signature,
+            nonce,
+            exchange_hash,
+        })
     }
 
     fn verify_user_auth_inner(
@@ -442,6 +418,7 @@ pub struct KeyVaultServer<E: EntropySource> {
     kex_hash_buf: [u8; 64],
     kex_hash_len: usize,
     sig_cache: Option<[u8; key_ipc::MLDSA87_SIG_BYTES]>,
+    nonce_cache: Option<[u8; KEX_NONCE_BYTES]>,
     auth_pk_buf: [u8; key_ipc::MLDSA87_PK_BYTES],
     auth_pk_len: usize,
     auth_msg_buf: [u8; MAX_USERAUTH_MSG_BYTES],
@@ -479,6 +456,7 @@ impl<E: EntropySource> KeyVaultServer<E> {
             kex_hash_buf: [0u8; 64],
             kex_hash_len: 0,
             sig_cache: None,
+            nonce_cache: None,
             auth_pk_buf: [0u8; key_ipc::MLDSA87_PK_BYTES],
             auth_pk_len: 0,
             auth_msg_buf: [0u8; MAX_USERAUTH_MSG_BYTES],
@@ -498,6 +476,7 @@ impl<E: EntropySource> KeyVaultServer<E> {
             sig.zeroize();
         }
         self.sig_cache = None;
+        self.nonce_cache = None;
     }
 
     fn reset_auth_buffers(&mut self) {
@@ -528,6 +507,7 @@ impl<E: EntropySource> KeyVaultServer<E> {
     ///
     /// Returns `(reply_word, optional_auth_gate_signal)` where `optional_auth_gate_signal`
     /// is sent to `newos-supervisor-pd` over `CapId::BOOTSTRAP_AUTH_GATE_EP`.
+    #[allow(clippy::too_many_lines)] // One dispatcher for the whole request protocol.
     pub fn handle_ipc_word(&mut self, badge: u64, req: u64, now_ms: i64) -> (u64, Option<u64>) {
         // Strictly reject any caller other than `newos-ssh-pd` (PD 4).
         if badge != key_ipc::BADGE_SSH {
@@ -583,8 +563,9 @@ impl<E: EntropySource> KeyVaultServer<E> {
                     return (key_ipc::REPLY_DENIED, None);
                 }
                 match self.vault.sign_kex_hash(&self.kex_hash_buf, now_ms) {
-                    Ok(sig) => {
-                        self.sig_cache = Some(sig);
+                    Ok(signed) => {
+                        self.sig_cache = Some(signed.signature);
+                        self.nonce_cache = Some(signed.nonce);
                         (key_ipc::REPLY_OK, None)
                     }
                     Err(VaultError::RateLimited) => (key_ipc::REPLY_RATE_LIMITED, None),
@@ -602,6 +583,18 @@ impl<E: EntropySource> KeyVaultServer<E> {
                 let mut word = [0u8; 8];
                 let take = (sig_cache.len() - byte_off).min(8);
                 word[..take].copy_from_slice(&sig_cache[byte_off..byte_off + take]);
+                (u64::from_le_bytes(word), None)
+            }
+            key_ipc::OP_SIGN_KEX_READ_NONCE_WORD => {
+                let Some(ref nonce) = self.nonce_cache else {
+                    return (0, None);
+                };
+                let byte_off = idx.saturating_mul(8);
+                let Some(bytes) = nonce.get(byte_off..byte_off.saturating_add(8)) else {
+                    return (0, None);
+                };
+                let mut word = [0u8; 8];
+                word.copy_from_slice(bytes);
                 (u64::from_le_bytes(word), None)
             }
             key_ipc::OP_VERIFY_RESET => {
@@ -696,21 +689,29 @@ mod tests {
     fn mldsa87_hedged_kex_signing_and_context_separation() {
         let mut vault =
             KeyVault::new(DeterministicTestEntropy(0x1111), b"kex-test", &[]).expect("vault init");
-        let hash64 = sha3_512(b"exchange-hash-v1");
-        let sig_bytes = vault.sign_kex_hash(&hash64, 1_000).expect("sign kex");
+        let transcript = sha3_512(b"exchange-hash-v1");
+        let signed = vault.sign_kex_hash(&transcript, 1_000).expect("sign kex");
+        // The vault signs the exchange hash it derived from its own nonce, not the caller's input.
+        assert_eq!(
+            signed.exchange_hash,
+            kex_exchange_hash(&transcript, &signed.nonce)
+        );
+        assert_ne!(signed.exchange_hash, transcript);
 
         let mut pk_arr = EncodedVerifyingKey::<MlDsa87>::default();
         pk_arr.copy_from_slice(vault.host_public_key());
         let vk = VerifyingKey::<MlDsa87>::decode(&pk_arr);
 
         let mut sig_arr = EncodedSignature::<MlDsa87>::default();
-        sig_arr.copy_from_slice(&sig_bytes);
+        sig_arr.copy_from_slice(&signed.signature);
         let sig = Signature::<MlDsa87>::decode(&sig_arr).expect("valid sig encoding");
 
         // Valid under CTX_KEX
-        assert!(vk.verify_with_context(&hash64, CTX_KEX, &sig));
+        assert!(vk.verify_with_context(&signed.exchange_hash, CTX_KEX, &sig));
+        // The signature does not cover the caller-supplied transcript hash on its own.
+        assert!(!vk.verify_with_context(&transcript, CTX_KEX, &sig));
         // FIPS 204 context separation: MUST fail under CTX_USERAUTH
-        assert!(!vk.verify_with_context(&hash64, CTX_USERAUTH, &sig));
+        assert!(!vk.verify_with_context(&signed.exchange_hash, CTX_USERAUTH, &sig));
 
         // Token bucket permits burst up to SIGN_BUCKET_CAPACITY (4) so a single attacker
         // cannot globally DoS legitimate clients, then rate-limits until 250 ms refill (`H3`).
@@ -718,29 +719,60 @@ mod tests {
             let h = sha3_512(&[b'e', b'x', i]);
             assert!(vault.sign_kex_hash(&h, 1_100).is_ok());
         }
-        let hash64_burst_exceeded = sha3_512(b"exchange-hash-burst-5");
         assert_eq!(
-            vault.sign_kex_hash(&hash64_burst_exceeded, 1_100).err(),
+            vault
+                .sign_kex_hash(&sha3_512(b"exchange-hash-burst-5"), 1_100)
+                .err(),
             Some(VaultError::RateLimited)
         );
-        // Replaying the exact same exchange hash MUST be rejected (`N6`) after refill
-        assert_eq!(
-            vault.sign_kex_hash(&hash64, 1_500).err(),
-            Some(VaultError::SessionIdMismatch)
-        );
-        // Fresh exchange hash after refill succeeds
-        assert!(vault.sign_kex_hash(&hash64_burst_exceeded, 2_000).is_ok());
+    }
 
-        // M12: Even after 80 more distinct handshakes (exceeding the 64-entry exact ring buffer),
-        // replaying the original `hash64` MUST still be rejected by the unflushable Bloom filter.
-        for i in 10i64..90 {
-            let h = sha3_512(&i.to_le_bytes());
-            assert!(vault.sign_kex_hash(&h, 3_000 + i * 500).is_ok());
+    #[test]
+    fn replaying_a_transcript_hash_never_reproduces_an_exchange_hash() {
+        let mut vault =
+            KeyVault::new(DeterministicTestEntropy(0x1212), b"fresh", &[]).expect("vault init");
+        let transcript = sha3_512(b"recorded-handshake");
+        let first = vault.sign_kex_hash(&transcript, 1_000).expect("sign kex");
+        // A caller replaying the same input (after any number of other handshakes) gets a new
+        // nonce and therefore a new exchange hash: the recorded session cannot be reopened.
+        for i in 0i64..80 {
+            let other = sha3_512(&i.to_le_bytes());
+            assert!(vault.sign_kex_hash(&other, 2_000 + i * 500).is_ok());
         }
+        let replay = vault.sign_kex_hash(&transcript, 100_000).expect("sign kex");
+        assert_ne!(replay.nonce, first.nonce);
+        assert_ne!(replay.exchange_hash, first.exchange_hash);
+
+        // User-authentication data bound to the recorded exchange hash is refused, because the
+        // pending session is bound to the new one.
+        let mut recorded = [0u8; 72];
+        recorded[0..4].copy_from_slice(&64u32.to_be_bytes());
+        recorded[4..68].copy_from_slice(&first.exchange_hash);
         assert_eq!(
-            vault.sign_kex_hash(&hash64, 100_000).err(),
-            Some(VaultError::SessionIdMismatch)
+            vault.verify_user_auth(
+                &[0u8; key_ipc::MLDSA87_PK_BYTES],
+                &recorded,
+                &[0u8; key_ipc::MLDSA87_SIG_BYTES]
+            ),
+            Err(VaultError::SessionIdMismatch)
         );
+    }
+
+    #[test]
+    fn signing_never_refuses_a_new_handshake_however_many_came_before() {
+        // With the old per-boot replay filter, 16 of the first 500 and 186 of the first 1000
+        // distinct handshakes were refused. No handshake may be refused for that reason.
+        let mut vault =
+            KeyVault::new(DeterministicTestEntropy(0x4242), b"soak", &[]).expect("vault init");
+        for i in 0u32..700 {
+            let transcript = sha3_512(&i.to_le_bytes());
+            assert!(
+                vault
+                    .sign_kex_hash(&transcript, 1_000 + i64::from(i) * 1_000)
+                    .is_ok(),
+                "handshake {i} was refused"
+            );
+        }
     }
 
     #[test]
@@ -757,8 +789,10 @@ mod tests {
         .expect("vault init");
 
         // 1. Host signs KEX hash -> sets single-use pending_session_id
-        let sid = sha3_512(b"session-1");
-        let _ = vault.sign_kex_hash(&sid, 1_000).expect("sign kex");
+        let sid = vault
+            .sign_kex_hash(&sha3_512(b"session-1"), 1_000)
+            .expect("sign kex")
+            .exchange_hash;
 
         // 2. Client signs `string(sid) || "userauth-payload"` under CTX_USERAUTH
         let mut signed_data = [0u8; 80];
@@ -817,6 +851,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // One scripted session against the server.
     fn key_vault_server_enforces_ssh_pd_badge_and_emits_auth_gate() {
         let (client_signing_key, client_pk) = make_client_keypair(0x99);
         let allowed_static: &'static [[u8; key_ipc::MLDSA87_PK_BYTES]] =
@@ -838,7 +873,7 @@ mod tests {
         }
 
         // Stream KEX hash + commit
-        let sid = sha3_512(b"ipc-session");
+        let transcript_hash = sha3_512(b"ipc-session");
         assert_eq!(
             srv.handle_ipc_word(
                 key_ipc::BADGE_SSH,
@@ -847,7 +882,21 @@ mod tests {
             ),
             (key_ipc::REPLY_OK, None)
         );
-        push_ipc_chunks(&mut srv, key_ipc::OP_SIGN_KEX_PUSH_BASE, &sid, 1_000);
+        // No nonce is readable before a signature has been made.
+        assert_eq!(
+            srv.handle_ipc_word(
+                key_ipc::BADGE_SSH,
+                key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, 0),
+                1_000
+            ),
+            (0, None)
+        );
+        push_ipc_chunks(
+            &mut srv,
+            key_ipc::OP_SIGN_KEX_PUSH_BASE,
+            &transcript_hash,
+            1_000,
+        );
         assert_eq!(
             srv.handle_ipc_word(
                 key_ipc::BADGE_SSH,
@@ -856,6 +905,31 @@ mod tests {
             ),
             (key_ipc::REPLY_OK, None)
         );
+        // Read back the vault's nonce and derive the exchange hash the session is bound to.
+        let mut nonce = [0u8; KEX_NONCE_BYTES];
+        for (i, word) in nonce.chunks_mut(8).enumerate() {
+            let (reply, gate) = srv.handle_ipc_word(
+                key_ipc::BADGE_SSH,
+                key_ipc::encode_word_req(
+                    key_ipc::OP_SIGN_KEX_READ_NONCE_WORD,
+                    u32::try_from(i).expect("word index"),
+                ),
+                1_000,
+            );
+            assert_eq!(gate, None);
+            word.copy_from_slice(&reply.to_le_bytes());
+        }
+        assert_ne!(nonce, [0u8; KEX_NONCE_BYTES]);
+        // Reading past the nonce yields nothing.
+        assert_eq!(
+            srv.handle_ipc_word(
+                key_ipc::BADGE_SSH,
+                key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, 4),
+                1_000
+            ),
+            (0, None)
+        );
+        let sid = kex_exchange_hash(&transcript_hash, &nonce);
 
         // Stream valid userauth + commit -> emits SESSION_OPEN
         let mut signed_data = [0u8; 72];
@@ -952,8 +1026,10 @@ mod tests {
             Err(VaultError::NoPendingSession)
         );
 
-        let sid = sha3_512(b"session-neg-1");
-        let _ = vault.sign_kex_hash(&sid, 1_000).expect("sign kex");
+        let sid = vault
+            .sign_kex_hash(&sha3_512(b"session-neg-1"), 1_000)
+            .expect("sign kex")
+            .exchange_hash;
 
         // Attempt 1: truncated signed_data
         assert_eq!(
@@ -997,8 +1073,10 @@ mod tests {
         let (client_signing_key, client_pk) = make_client_keypair(0xC3);
         let mut empty_vault =
             KeyVault::new(DeterministicTestEntropy(0x6666), b"empty-ak", &[]).expect("vault init");
-        let sid = sha3_512(b"session-empty-ak");
-        let _ = empty_vault.sign_kex_hash(&sid, 1_000).expect("sign kex");
+        let sid = empty_vault
+            .sign_kex_hash(&sha3_512(b"session-empty-ak"), 1_000)
+            .expect("sign kex")
+            .exchange_hash;
         let mut data = [0u8; 72];
         data[0..4].copy_from_slice(&64u32.to_be_bytes());
         data[4..68].copy_from_slice(&sid);
@@ -1016,7 +1094,11 @@ mod tests {
             allowed_static,
         )
         .expect("vault init");
-        let _ = vault.sign_kex_hash(&sid, 1_000).expect("sign kex");
+        let sid = vault
+            .sign_kex_hash(&sha3_512(b"session-tamper-sig"), 1_000)
+            .expect("sign kex")
+            .exchange_hash;
+        data[4..68].copy_from_slice(&sid);
         let prefix = [0u8, CTX_USERAUTH_LEN];
         let sig = client_signing_key
             .expanded_key()
@@ -1096,6 +1178,71 @@ mod tests {
         let srv_dbg = format!("{srv:?}");
         assert!(srv_dbg.contains("<redacted>"));
         assert!(srv_dbg.contains("KeyVaultServer"));
+    }
+
+    #[test]
+    fn rate_limited_commit_succeeds_on_retry_without_resending_the_transcript() {
+        let vault =
+            KeyVault::new(DeterministicTestEntropy(0x9100), b"retry", &[]).expect("vault init");
+        let mut srv = KeyVaultServer::new(vault);
+        let commit = key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_COMMIT, 0);
+        let reset = key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_RESET, 0);
+        // Another peer burns the whole burst of four tokens at t = 1000 ms.
+        for i in 0u8..4 {
+            assert_eq!(
+                srv.handle_ipc_word(key_ipc::BADGE_SSH, reset, 1_000),
+                (key_ipc::REPLY_OK, None)
+            );
+            push_ipc_chunks(
+                &mut srv,
+                key_ipc::OP_SIGN_KEX_PUSH_BASE,
+                &sha3_512(&[b'x', i]),
+                1_000,
+            );
+            assert_eq!(
+                srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_000),
+                (key_ipc::REPLY_OK, None)
+            );
+        }
+        // A legitimate handshake arrives while the bucket is empty.
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, reset, 1_010),
+            (key_ipc::REPLY_OK, None)
+        );
+        push_ipc_chunks(
+            &mut srv,
+            key_ipc::OP_SIGN_KEX_PUSH_BASE,
+            &sha3_512(b"legitimate"),
+            1_010,
+        );
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_010),
+            (key_ipc::REPLY_RATE_LIMITED, None)
+        );
+        // Still limited 100 ms later; nothing was signed, so no nonce is readable.
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_110),
+            (key_ipc::REPLY_RATE_LIMITED, None)
+        );
+        assert_eq!(
+            srv.handle_ipc_word(
+                key_ipc::BADGE_SSH,
+                key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, 0),
+                1_110
+            ),
+            (0, None)
+        );
+        // Once a token has refilled, the same staged transcript is signed on a plain retry.
+        assert_eq!(
+            srv.handle_ipc_word(key_ipc::BADGE_SSH, commit, 1_260),
+            (key_ipc::REPLY_OK, None)
+        );
+        let (nonce_word, _) = srv.handle_ipc_word(
+            key_ipc::BADGE_SSH,
+            key_ipc::encode_word_req(key_ipc::OP_SIGN_KEX_READ_NONCE_WORD, 0),
+            1_260,
+        );
+        assert_ne!(nonce_word, 0);
     }
 
     #[test]

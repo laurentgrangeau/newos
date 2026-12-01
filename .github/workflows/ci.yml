@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Jobs only read the repository; none needs to write to it.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -13,7 +17,7 @@ jobs:
     name: Format, Clippy, Audit & Host/E2E Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain
         run: rustup show
       - name: Check formatting
@@ -31,7 +35,7 @@ jobs:
     name: AArch64 Target Clippy (HAL, User-RT & PDs) + Variant Builds
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain & targets
         run: |
           rustup show
@@ -41,6 +45,7 @@ jobs:
       - name: Clippy AArch64 kernel & HAL (soft-float, all + pedantic + nursery)
         run: |
           cargo clippy -p newos-hal -p newos-kernel --target aarch64-unknown-none-softfloat -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem -- -W clippy::pedantic -W clippy::nursery -D warnings
+          cargo clippy -p newos-hal --features mmio-gpio,mmio-mbox,mmio-thermal,mmio-rp1-uart,mmio-sdhci,mmio-xhci,mmio-v3d --target aarch64-unknown-none-softfloat -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem -- -W clippy::pedantic -W clippy::nursery -D warnings
       - name: Clippy AArch64 user-rt & EL0 protection domains (all + pedantic + nursery)
         run: |
           cargo clippy -p newos-user-rt -p newos-supervisor-pd -p newos-shell-pd -p newos-worker-pd -p newos-net-pd -p newos-key-pd -p newos-ssh-pd --target aarch64-unknown-none -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem -- -W clippy::pedantic -W clippy::nursery -D warnings
@@ -54,7 +59,7 @@ jobs:
     name: 4-Core QEMU AArch64 Boot (Debug & Release, Full SSH PDs)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain & targets
         run: |
           rustup show
@@ -65,13 +70,15 @@ jobs:
         run: cargo xtask test
       - name: Run 4-core QEMU release boot test
         run: cargo xtask test --release
+      - name: Run on-target SSH login test
+        run: cargo xtask ssh-test
 
   kani-verification:
     name: Kani Formal Verification Proofs
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Kani model checker
         run: |
           cargo install --locked kani-verifier

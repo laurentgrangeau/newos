@@ -685,6 +685,19 @@ impl BuildProfile {
                 self.arch
             )));
         }
+        // The CPU name is pasted into the compiler flags (`-C target-cpu=<cpu>`), so anything
+        // but a plain name could smuggle in further flags.
+        let cpu_is_plain_name = !self.cpu.is_empty()
+            && self.cpu.len() <= 32
+            && self.cpu.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'+')
+            });
+        if !cpu_is_plain_name {
+            return Err(XtaskError::ProfileValidation(format!(
+                "Profile error: `[target].cpu = \"{}\"` is not a CPU name (lowercase letters, digits, `-`, `.`, `+`)",
+                self.cpu
+            )));
+        }
         for alg in &self.crypto_algorithms {
             if !matches!(
                 alg.as_str(),
@@ -829,27 +842,9 @@ impl BuildProfile {
         if !self.wdt_drivers.is_empty() {
             feats.push("mmio-wdt".into());
         }
-        if !self.gpio_drivers.is_empty() {
-            feats.push("mmio-gpio".into());
-        }
-        if self.board_drivers.iter().any(|d| d == "mailbox") {
-            feats.push("mmio-mbox".into());
-        }
-        if self.board_drivers.iter().any(|d| d == "thermal") {
-            feats.push("mmio-thermal".into());
-        }
-        if self.board_drivers.iter().any(|d| d == "rp1-bus") {
-            feats.push("mmio-rp1-uart".into());
-        }
-        if self.storage_drivers.iter().any(|d| d == "sdhci") {
-            feats.push("mmio-sdhci".into());
-        }
-        if !self.usb_drivers.is_empty() {
-            feats.push("mmio-xhci".into());
-        }
-        if self.gpu_drivers.iter().any(|d| d == "v3d") {
-            feats.push("mmio-v3d".into());
-        }
+        // The gpio, board, storage, usb and gpu driver lists name crates under
+        // `experimental/` that no protection domain links. They add no kernel feature: a
+        // device window nobody uses is authority handed out for nothing.
         feats
     }
 
@@ -1135,6 +1130,48 @@ mod tests {
             p.kernel_features(),
             vec!["arch-aarch64", "board-rpi5", "sched-fifo"]
         );
+    }
+
+    #[test]
+    fn unlinked_drivers_grant_no_device_window() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask crate has workspace root parent")
+            .to_path_buf();
+        let p = BuildProfile::from_file(&root.join("profiles/rpi5-full.toml"))
+            .expect("rpi5-full profile parses");
+        // The profile lists every driver, including the ones no protection domain links.
+        assert_ne!(p.gpio_drivers, Vec::<String>::new());
+        assert_ne!(p.usb_drivers, Vec::<String>::new());
+        let windows: Vec<String> = p
+            .kernel_features()
+            .into_iter()
+            .filter(|f| f.starts_with("mmio-"))
+            .collect();
+        assert_eq!(windows, vec!["mmio-wdt"], "only the watchdog is driven");
+    }
+
+    #[test]
+    fn a_cpu_value_that_is_not_a_plain_name_is_refused() {
+        let mut p = BuildProfile::default_full(TargetBoard::QemuVirt);
+        for good in ["cortex-a76", "cortex-a72", "neoverse-n1", "generic"] {
+            p.cpu = good.into();
+            assert!(p.validate().is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "cortex-a76 -C link-arg=-Tevil.ld",
+            "cortex-a76\t-Zunstable",
+            "Cortex-A76",
+            "native;rm",
+            "a-very-long-name-that-is-not-a-cpu-at-all",
+        ] {
+            p.cpu = bad.into();
+            assert!(
+                matches!(p.validate(), Err(XtaskError::ProfileValidation(_))),
+                "accepted {bad:?}"
+            );
+        }
     }
 
     #[test]

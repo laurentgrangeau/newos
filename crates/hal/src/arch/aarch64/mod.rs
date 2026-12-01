@@ -10,6 +10,7 @@ pub mod smp;
 pub mod syscall;
 
 use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +19,7 @@ use newos_kernel_core::memory::{
     CpuSecurityFeatures, PageAccess, PageCachePolicy, PageFlags, PagePrivilege, PhysAddr,
     PhysFrame, UntypedInventory, VSpaceMapper, VirtAddr,
 };
-use newos_kernel_core::{BootInfo, DomainRole, HalPlatform};
+use newos_kernel_core::{BootInfo, DomainRole, HalPlatform, layout};
 
 use crate::board::PsciConduit;
 
@@ -92,7 +93,7 @@ fn read_cpu_id_regs() -> CpuIdRegs {
     }
 }
 
-fn enable_pan_ssbs(has_pan: bool, has_ssbs: bool) {
+fn enable_pan_ssbs(has_pan: bool, has_ssbs: bool, has_ssbs_msr: bool) {
     if !has_pan && !has_ssbs {
         return;
     }
@@ -112,8 +113,10 @@ fn enable_pan_ssbs(has_pan: bool, has_ssbs: bool) {
         if has_pan {
             asm!("msr pan, #1", "isb", options(nomem, nostack));
         }
-        if has_ssbs {
-            // Set `PSTATE.SSBS = 0` immediately via architectural `SSBS` system register (`s3_3_c4_c2_6`).
+        if has_ssbs_msr {
+            // Set `PSTATE.SSBS = 0` immediately via the `SSBS` system register (`s3_3_c4_c2_6`).
+            // The register form only exists when `ID_AA64PFR1_EL1.SSBS >= 2`; with the field at 1
+            // the `SCTLR_EL1.DSSBS` setting above takes effect on the next exception entry.
             asm!("msr s3_3_c4_c2_6, xzr", "isb", options(nomem, nostack));
         }
     }
@@ -187,8 +190,9 @@ fn probe_and_enable_cpu_hardening() {
     let has_pan = ((regs.mmfr1 >> 20) & 0xF) != 0;
     let has_csv2 = ((regs.pfr0 >> 56) & 0xF) != 0;
     let has_csv3 = ((regs.pfr0 >> 60) & 0xF) != 0;
-    let has_ssbs = ((regs.pfr1 >> 4) & 0xF) != 0;
-    enable_pan_ssbs(has_pan, has_ssbs);
+    let ssbs_field = (regs.pfr1 >> 4) & 0xF;
+    let has_ssbs = ssbs_field != 0;
+    enable_pan_ssbs(has_pan, has_ssbs, ssbs_field >= 2);
 
     let pmu_ver = (regs.dfr0 >> 8) & 0xF;
     let has_pmuv3 = pmu_ver >= 1 && pmu_ver != 0xF;
@@ -246,7 +250,23 @@ global_asm!(
     ".balign 128", "b __newos_unhandled_el1",
     ".balign 128", "b __newos_unhandled_el1",
     ".balign 128", "b __newos_unhandled_el1",
+    // EL1 synchronous entry. Before pushing anything, check that the 176-byte save area fits on
+    // the current stack: if `SP` is inside the kernel stack region and the save area would start
+    // in a guard half, switch to the emergency stack instead of faulting on the push forever.
+    // `x0` and `SP` are swapped arithmetically so no scratch register or memory is needed.
     "__newos_sync_el1:",
+    "sub sp, sp, #176",
+    "add sp, sp, x0",
+    "sub x0, sp, x0",
+    "eor x0, x0, #0xffffc00000000000",
+    "tst x0, #0xfffffffffff80000",
+    "b.ne 3f",
+    "tbz x0, #15, __newos_el1_stack_overflow",
+    "3:",
+    "eor x0, x0, #0xffffc00000000000",
+    "sub x0, sp, x0",
+    "sub sp, sp, x0",
+    "add sp, sp, #176",
     "stp x0,  x1,  [sp, #-16]!",
     "stp x2,  x3,  [sp, #-16]!",
     "stp x4,  x5,  [sp, #-16]!",
@@ -407,10 +427,21 @@ global_asm!(
     "ldp x2,  x3,  [x0, #16]",
     "ldp x0,  x1,  [x0, #0]",
     "eret",
+    "__newos_el1_stack_overflow:",
+    "mov x4, #1",
+    "b 2f",
     "__newos_unhandled_el1:",
+    "mov x4, #0",
+    "2:",
+    // Select this CPU's 4 KiB emergency stack: base + (cpu + 1) * 4096.
     "adrp x9, {emerg_stack}",
     "add x9, x9, :lo12:{emerg_stack}",
-    "add sp, x9, #4096",
+    "mrs x10, tpidr_el1",
+    "and x10, x10, #7",
+    "add x10, x10, #1",
+    "lsl x10, x10, #12",
+    "add x9, x9, x10",
+    "mov sp, x9",
     "mrs x0, esr_el1",
     "mrs x1, elr_el1",
     "mrs x2, far_el1",
@@ -423,23 +454,39 @@ global_asm!(
     sync_el0 = sym syscall::sync_el0_dispatch,
     irq_el0 = sym syscall::irq_el0_dispatch,
     unhandled_el1 = sym aarch64_unhandled_el1_handler,
-    emerg_stack = sym EL1_EMERGENCY_STACK,
+    emerg_stack = sym EL1_EMERGENCY_STACKS,
 );
 
-/// Static 4 KiB emergency stack used exclusively by `__newos_unhandled_el1` so an EL1
-/// stack overflow into a guard page prints diagnostics instead of double-faulting.
+const EMERGENCY_STACK_BYTES: usize = 4096;
+
+/// Per-CPU 4 KiB emergency stacks used only by the fatal EL1 paths (`__newos_unhandled_el1`
+/// and `__newos_el1_stack_overflow`), so a kernel stack overflow or an unexpected exception
+/// prints a diagnostic instead of faulting again on the stack it was already using.
+///
+/// Interior mutability keeps the array out of read-only data: the CPU writes to it.
 #[repr(C, align(16))]
-struct EmergencyStack([u8; 4096]);
+struct EmergencyStacks(UnsafeCell<[[u8; EMERGENCY_STACK_BYTES]; syscall::MAX_CPUS]>);
 
-static EL1_EMERGENCY_STACK: EmergencyStack = EmergencyStack([0; 4096]);
+// SAFETY: Rust code never reads or writes the array. Each CPU uses only its own 4 KiB slice as
+// a stack, selected by `TPIDR_EL1` in the entry stub, with exceptions masked, on a path that
+// never returns.
+unsafe impl Sync for EmergencyStacks {}
 
-/// Per-CPU top-of-stack virtual addresses for guarded 32 KiB EL1 stacks (4 KiB unmapped guard below).
-static EL1_GUARDED_STACK_TOPS: [AtomicU64; 4] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static EL1_EMERGENCY_STACKS: EmergencyStacks = EmergencyStacks(UnsafeCell::new(
+    [[0; EMERGENCY_STACK_BYTES]; syscall::MAX_CPUS],
+));
+
+// The entry stubs hard-code these values as instruction immediates.
+const _: () = assert!(syscall::MAX_CPUS == 8);
+const _: () = assert!(EMERGENCY_STACK_BYTES == 1 << 12);
+const _: () = assert!(syscall::MAX_CPUS == layout::MAX_KERNEL_STACKS);
+const _: () = assert!(layout::KERNEL_STACK_BASE == 0xffff_c000_0000_0000);
+const _: () = assert!(layout::KERNEL_STACK_WINDOW_MASK == 0xffff_ffff_fff8_0000);
+const _: () = assert!(layout::KERNEL_STACK_MAPPED_BIT == 15);
+
+/// Per-CPU top-of-stack virtual addresses of the guarded EL1 stacks (unmapped guard below each).
+static EL1_GUARDED_STACK_TOPS: [AtomicU64; syscall::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; syscall::MAX_CPUS];
 
 /// Return the top-of-stack VA for `cpu_id`'s guarded EL1 stack, or `None` if not mapped.
 #[must_use]
@@ -484,11 +531,23 @@ extern "C" fn bsp_userspace_trampoline() -> ! {
     syscall::start_userspace()
 }
 
-extern "C" fn aarch64_unhandled_el1_handler(esr: u64, elr: u64, far: u64, spsr: u64) -> ! {
+extern "C" fn aarch64_unhandled_el1_handler(
+    esr: u64,
+    elr: u64,
+    far: u64,
+    spsr: u64,
+    stack_overflow: u64,
+) -> ! {
     let mut s = serial::UnlockedPl011;
+    let what = if stack_overflow != 0 {
+        "EL1 kernel stack overflow"
+    } else {
+        "unhandled EL1 exception"
+    };
     let _ = writeln!(
         s,
-        "[newos-hal] FATAL unhandled EL1 exception ESR={esr:#018x} ELR={elr:#018x} FAR={far:#018x} SPSR={spsr:#018x}"
+        "[newos-hal] FATAL {what} (cpu={}) ESR={esr:#018x} ELR={elr:#018x} FAR={far:#018x} SPSR={spsr:#018x}",
+        get_cpu_id()
     );
     system_off(ShutdownStatus::Failed)
 }
@@ -705,7 +764,7 @@ fn read_phys_bytes(
     phys_addr: u64,
     dst: &mut [u8],
 ) -> bool {
-    const ACPI_SCRATCH_VIRT: u64 = 0xffff_b003_0000_0000;
+    const ACPI_SCRATCH_VIRT: u64 = layout::ACPI_SCRATCH_VIRT;
 
     let Ok(scratch_va) = VirtAddr::new_page_aligned(ACPI_SCRATCH_VIRT) else {
         return false;
@@ -896,17 +955,18 @@ fn probe_acpi_hardware(
 type MmioWindow = (PhysAddr, u64, u64);
 
 fn allocate_guarded_el1_stacks(vspace: &mut paging::Aarch64VSpace, untyped: &mut UntypedInventory) {
-    // Allocate per-CPU guarded 32 KiB EL1 kernel stacks in `TTBR1_EL1` with an unmapped
-    // 4 KiB guard page directly below each core's stack.
-    const KERNEL_STACK_BASE: u64 = 0xffff_b010_0000_0000;
-    const KERNEL_GUARD_BYTES: u64 = 4096;
-    const KERNEL_STACK_PAGES: u64 = 8;
-    const KERNEL_STACK_STRIDE: u64 = KERNEL_GUARD_BYTES + KERNEL_STACK_PAGES * 4096;
+    // Allocate one guarded EL1 kernel stack per possible CPU in `TTBR1_EL1`. Each CPU owns a
+    // slot whose lower half is left unmapped as a guard (see `newos_kernel_core::layout`).
     for (cpu, stack_top) in EL1_GUARDED_STACK_TOPS.iter().enumerate() {
-        let base = KERNEL_STACK_BASE + (cpu as u64) * KERNEL_STACK_STRIDE;
+        let (Some(bottom), Some(top)) = (
+            layout::kernel_stack_bottom(cpu),
+            layout::kernel_stack_top(cpu),
+        ) else {
+            continue;
+        };
         let mut ok = true;
-        for p in 0..KERNEL_STACK_PAGES {
-            let va = base + KERNEL_GUARD_BYTES + p * 4096;
+        let mut va = bottom;
+        while va < top {
             let mapped = VirtAddr::new_page_aligned(va)
                 .and_then(|v| {
                     untyped
@@ -918,9 +978,10 @@ fn allocate_guarded_el1_stacks(vspace: &mut paging::Aarch64VSpace, untyped: &mut
                 ok = false;
                 break;
             }
+            va += 4096;
         }
         if ok {
-            stack_top.store(base + KERNEL_STACK_STRIDE, Ordering::Release);
+            stack_top.store(top, Ordering::Release);
         }
     }
 }
@@ -941,7 +1002,7 @@ fn map_boot_uart(
     hhdm_offset: u64,
     uart_phys: u64,
 ) {
-    const UART_VIRT: u64 = 0xffff_b000_0000_0000;
+    const UART_VIRT: u64 = layout::UART_VIRT;
     if let Ok(uart_virt) = VirtAddr::new_page_aligned(UART_VIRT)
         && let Ok(frame) = PhysFrame::from_aligned(PhysAddr::new(uart_phys))
         && vspace
@@ -1022,13 +1083,13 @@ fn map_net_and_rng_mmio(
     // - Local test harness (`qemu` cmdline): QEMU `virt` VirtIO-MMIO slots 0..31: `0x0A00_0000`
     const RPI5_RP1_GEM_PHYS: u64 = 0x1F_0010_0000;
     const QEMU_NET_MMIO_PHYS: u64 = 0x0a00_0000;
-    const NET_MMIO_VIRT: u64 = 0xffff_b001_0000_0000;
+    const NET_MMIO_VIRT: u64 = layout::NET_MMIO_VIRT;
     const NET_MMIO_PAGES: u64 = 4;
     const VIRTIO_DEV_NET: u32 = 1;
     const VIRTIO_DEV_RNG: u32 = 4;
     const RPI5_RNG200_PHYS: u64 = 0x10_7D20_8000;
     const RPI5_RNG200_LEN: u64 = 0x28;
-    const RNG_MMIO_VIRT: u64 = 0xffff_b005_0000_0000;
+    const RNG_MMIO_VIRT: u64 = layout::RNG_MMIO_VIRT;
 
     let net_mmio_phys = if qemu_virt {
         QEMU_NET_MMIO_PHYS
@@ -1123,8 +1184,8 @@ fn map_gic(
     cpu_if_phys: u64,
     virt_timer_irq: u32,
 ) {
-    const GICD_VIRT: u64 = 0xffff_b002_0000_0000;
-    const GICC_VIRT: u64 = 0xffff_b002_0000_1000;
+    const GICD_VIRT: u64 = layout::GICD_VIRT;
+    const GICC_VIRT: u64 = layout::GICC_VIRT;
     if let Ok(dist_va) = VirtAddr::new_page_aligned(GICD_VIRT)
         && let Ok(cpu_if_va) = VirtAddr::new_page_aligned(GICC_VIRT)
         && let Ok(dist_fr) = PhysFrame::from_aligned(PhysAddr::new(dist_phys))
@@ -1151,7 +1212,7 @@ fn map_wdt_mmio(
 ) -> Option<MmioWindow> {
     const RPI5_PM_WDT_PHYS: u64 = 0x10_7D20_0000;
     const RPI5_PM_WDT_LEN: u64 = 0x100;
-    const WDT_MMIO_VIRT: u64 = 0xffff_b006_0000_0000;
+    const WDT_MMIO_VIRT: u64 = layout::WDT_MMIO_VIRT;
     if !qemu_virt
         && let Ok(wdt_va) = VirtAddr::new_page_aligned(WDT_MMIO_VIRT)
         && let Ok(wdt_fr) = PhysFrame::from_aligned(PhysAddr::new(RPI5_PM_WDT_PHYS))
@@ -1206,13 +1267,13 @@ fn map_rpi5_peripherals(vspace: &mut paging::Aarch64VSpace, untyped: &mut Untype
     // - Slot 21 (`BOOTSTRAP_THERMAL_MMIO`): BCM2712 AVS TMON Thermal Sensor (`0x10_7D5D_2000`)
     // - Slot 22 (`BOOTSTRAP_RP1_PERIPH_MMIO`): RP1 UART0
     const RPI5_MIP_PHYS: u64 = 0x10_0013_0000;
-    const RPI5_MIP_VIRT: u64 = 0xffff_b00b_0000_0000;
+    const RPI5_MIP_VIRT: u64 = layout::MIP_VIRT;
 
     #[cfg(feature = "mmio-gpio")]
     {
         const RP1_GPIO_PHYS: u64 = 0x1F_000D_0000;
         const RP1_GPIO_LEN: u64 = 0x24000;
-        const RP1_GPIO_VIRT: u64 = 0xffff_b007_0000_0000;
+        const RP1_GPIO_VIRT: u64 = layout::RP1_GPIO_VIRT;
         let mut gpio_ok = true;
         for block_off in [0x0_0000u64, 0x1_0000u64, 0x2_0000u64] {
             if map_mmio_pages(
@@ -1237,15 +1298,15 @@ fn map_rpi5_peripherals(vspace: &mut paging::Aarch64VSpace, untyped: &mut Untype
     }
 
     #[cfg(feature = "mmio-mbox")]
-    map_single_init_mmio_page(vspace, untyped, 20, 0x10_7C01_3000, 0xffff_b008_0000_0000);
+    map_single_init_mmio_page(vspace, untyped, 20, 0x10_7C01_3000, layout::MBOX_VIRT);
 
     #[cfg(feature = "mmio-thermal")]
-    map_single_init_mmio_page(vspace, untyped, 21, 0x10_7D5D_2000, 0xffff_b009_0000_0000);
+    map_single_init_mmio_page(vspace, untyped, 21, 0x10_7D5D_2000, layout::THERMAL_VIRT);
 
     // Narrow RP1 peripheral capability to the 4 KiB RP1 UART0 page (`P10`) instead of
     // spanning UART0, SPI0, I2C0, I2C1, and PWM0 in a single 420 KiB capability.
     #[cfg(feature = "mmio-rp1-uart")]
-    map_single_init_mmio_page(vspace, untyped, 22, 0x1F_0003_0000, 0xffff_b00a_0000_0000);
+    map_single_init_mmio_page(vspace, untyped, 22, 0x1F_0003_0000, layout::RP1_PERIPH_VIRT);
 
     // BCM2712 MIP MSI-X (`0x10_0013_0000`), microSD SDHCI (`0x10_00ff_f000`),
     // RP1 dual xHCI USB 3.0 (`0x1f_0020_0000` / `0x1f_0030_0000`), and PCIe ECAM.
@@ -1259,12 +1320,12 @@ fn map_rpi5_peripherals(vspace: &mut paging::Aarch64VSpace, untyped: &mut Untype
     }
 
     #[cfg(feature = "mmio-sdhci")]
-    map_single_init_mmio_page(vspace, untyped, 23, 0x10_00ff_f000, 0xffff_b00c_0000_0000);
+    map_single_init_mmio_page(vspace, untyped, 23, 0x10_00ff_f000, layout::SDHCI_VIRT);
 
     #[cfg(feature = "mmio-xhci")]
     for (slot, xhci_phys, xhci_virt) in [
-        (24usize, 0x1f_0020_0000u64, 0xffff_b00d_0000_0000u64),
-        (25usize, 0x1f_0030_0000u64, 0xffff_b00e_0000_0000u64),
+        (24usize, 0x1f_0020_0000u64, layout::XHCI0_VIRT),
+        (25usize, 0x1f_0030_0000u64, layout::XHCI1_VIRT),
     ] {
         if map_mmio_pages(vspace, untyped, xhci_virt, xhci_phys, 4) {
             syscall::register_extra_mmio_mapping(PhysAddr::new(xhci_phys), xhci_virt, 0x4000);
@@ -1279,7 +1340,7 @@ fn map_rpi5_peripherals(vspace: &mut paging::Aarch64VSpace, untyped: &mut Untype
     {
         const RPI5_V3D_PHYS: u64 = 0x10_0200_0000;
         const RPI5_V3D_LEN: u64 = 0x9000;
-        const RPI5_V3D_VIRT: u64 = 0xffff_b010_0000_0000;
+        const RPI5_V3D_VIRT: u64 = layout::V3D_VIRT;
         let mut v3d_ok = true;
         for off in [0x0000u64, 0x8000u64] {
             let ok = VirtAddr::new_page_aligned(RPI5_V3D_VIRT + off)
@@ -1310,7 +1371,7 @@ fn map_framebuffer(
     framebuffer: Option<newos_kernel_core::FramebufferInfo>,
 ) {
     // Map UEFI GOP / Limine linear framebuffer if present (capped at 4 MiB, slot 27).
-    const FB_VIRT: u64 = 0xffff_b012_0000_0000;
+    const FB_VIRT: u64 = layout::FRAMEBUFFER_VIRT;
     let Some(fb) = framebuffer else {
         return;
     };
@@ -1344,6 +1405,10 @@ fn map_framebuffer(
 impl Aarch64Platform {
     #[must_use]
     pub fn init(info: &mut BootInfo) -> Self {
+        // Install the exception vectors before anything else can trap, so an early fault
+        // reaches a NewOS handler rather than whatever the bootloader left in `VBAR_EL1`.
+        set_cpu_id(0);
+        install_vectors();
         let board = crate::board::select_board(info.qemu_virt);
         if info.hhdm_offset == 0 {
             let mut s = serial::UnlockedPl011;
@@ -1398,9 +1463,7 @@ impl Aarch64Platform {
         // Map capability-scoped Raspberry Pi 5 BCM2712 Hardware Watchdog MMIO (`0x10_7D20_0000`, `0x100` B):
         let wdt_mmio = map_wdt_mmio(&mut vspace, &mut info.untyped, info.qemu_virt);
 
-        set_cpu_id(0);
         probe_and_enable_cpu_hardening();
-        install_vectors();
         syscall::init(
             info.hhdm_offset,
             net_mmio,
@@ -1587,8 +1650,8 @@ impl HalPlatform for Aarch64Platform {
 
     fn start_userspace(&mut self) -> ! {
         if let Some(top) = guarded_el1_stack_top(0) {
-            // SAFETY: `top` is a 16-byte-aligned 32 KiB mapped stack with an unmapped 4 KiB
-            // guard page beneath it, and `bsp_userspace_trampoline` never returns.
+            // SAFETY: `top` is the 16-byte-aligned top of this CPU's mapped kernel stack with an
+            // unmapped guard beneath it, and `bsp_userspace_trampoline` never returns.
             unsafe { pivot_sp_and_jump(top.get(), bsp_userspace_trampoline) }
         }
         syscall::start_userspace()

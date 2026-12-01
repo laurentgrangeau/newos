@@ -1,6 +1,7 @@
 mod error;
 mod gpt;
 mod profile;
+mod ssh_test;
 
 use error::XtaskError;
 use profile::{BuildProfile, TargetBoard};
@@ -10,10 +11,15 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const LIMINE_BRANCH: &str = "v9.6.7-binary";
 const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
+/// Commit the `LIMINE_BRANCH` tag pointed at when it was pinned. A moved tag is refused.
+const LIMINE_COMMIT: &str = "ee5d29cd0a8034612dcd1df3f00052480db785c5";
+/// SHA-256 of the pinned `BOOTAA64.EFI`.
+const LIMINE_EFI_SHA256: &str = "bc79bb7237ac7d57081f06bb714c5bedd0b1635645ec6c58d597e1a493999b81";
 // Soft-float target for EL1 kernel so LLVM never emits NEON/FP instructions on syscall/IRQ paths (`H2`).
 const KERNEL_TARGET_TRIPLE: &str = "aarch64-unknown-none-softfloat";
 const EFI_FILENAME: &str = "BOOTAA64.EFI";
@@ -169,6 +175,11 @@ impl BuildMode {
     }
 }
 
+/// Authorized-keys file embedded into `newos-key-pd` for this invocation instead of the
+/// developer's own (`NEWOS_SSH_AUTHORIZED_KEYS` or `authorized_keys.mldsa87`). Set only by
+/// `ssh-test`, which generates a throwaway key.
+static AUTHORIZED_KEYS_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootMode {
     Interactive,
@@ -306,18 +317,48 @@ fn audit_elf_bytes(name: &str, data: &[u8]) -> Result<ElfAuditReport, XtaskError
     })
 }
 
+/// Fewest metrics `newos-bench --json` must report.
+const BENCH_MIN_METRICS: usize = 20;
+
+/// Check `newos-bench --json` output: `{"metrics":[{"category":..,"name":..,"value":N,"unit":..},..]}`.
+/// Every metric needs a finite, non-negative number, there must be at least
+/// [`BENCH_MIN_METRICS`] of them, and they must not all be zero. Returns the metric count.
 fn check_bench_json_output(stdout: &str) -> Result<usize, XtaskError> {
-    if !stdout.contains('{') || !stdout.contains('}') {
-        return Err(XtaskError::Verification(
-            "newos-bench --json did not emit JSON output".to_string(),
-        ));
+    let fail = |why: String| XtaskError::Verification(format!("newos-bench --json: {why}"));
+    let body = stdout.trim();
+    if !body.starts_with("{\"metrics\":[") || !body.ends_with("]}") {
+        return Err(fail("output is not a `metrics` JSON object".to_string()));
     }
-    if stdout.contains("NaN") || stdout.contains("Infinity") {
-        return Err(XtaskError::Verification(
-            "newos-bench --json emitted NaN/Infinity metric".to_string(),
-        ));
+    let names = body.matches("\"name\":").count();
+    let mut values = 0usize;
+    let mut non_zero = 0usize;
+    for part in body.split("\"value\":").skip(1) {
+        let text = part.split([',', '}']).next().unwrap_or_default().trim();
+        let value: f64 = text
+            .parse()
+            .map_err(|_| fail(format!("metric value `{text}` is not a number")))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(fail(format!(
+                "metric value `{text}` is not a finite, non-negative number"
+            )));
+        }
+        if value > 0.0 {
+            non_zero += 1;
+        }
+        values += 1;
     }
-    Ok(stdout.matches("\"ns_per_op\"").count() + stdout.matches("\"ops_per_sec\"").count())
+    if values != names {
+        return Err(fail(format!("{names} metric names but {values} values")));
+    }
+    if values < BENCH_MIN_METRICS {
+        return Err(fail(format!(
+            "only {values} metrics reported, expected at least {BENCH_MIN_METRICS}"
+        )));
+    }
+    if non_zero == 0 {
+        return Err(fail("every metric is zero".to_string()));
+    }
+    Ok(values)
 }
 
 fn check_qemu_serial_log(serial_log: &str) -> Result<(), XtaskError> {
@@ -410,11 +451,13 @@ fn run(args: &[String]) -> Result<(), XtaskError> {
         }
         "host-test" => run_host_tests(&root, mode),
         "miri" => run_miri_tests(&root),
+        "loom" => run_loom_tests(&root),
         "verify" => run_kani_verify(&root),
         "coverage" => run_coverage(&root, &args[1..]),
         "mutants" => run_mutants(&root, &args[1..]),
         "fuzz" => run_fuzz(&root, &args[1..]),
         "chaos" => run_chaos(&root, &args[1..], mode),
+        "ssh-test" => run_ssh_test(&root, &args[1..], mode),
         "audit-elf" => run_audit_elf(&root, &args[1..], mode),
         "bench-check" => run_bench_check(&root),
         "qemu-matrix" => run_qemu_matrix(&root, mode),
@@ -427,7 +470,7 @@ fn run(args: &[String]) -> Result<(), XtaskError> {
         "bench" => run_bench(&root, &args[1..]),
         "help" | "-h" | "--help" => {
             eprintln!(
-                "Usage: cargo xtask <config|feature-matrix|rpi5-image|build|run|test|host-test|miri|verify|coverage|mutants|fuzz|chaos|audit-elf|bench|bench-check> [options]\n\
+                "Usage: cargo xtask <config|feature-matrix|rpi5-image|build|run|test|host-test|ssh-test|miri|loom|verify|coverage|mutants|fuzz|chaos|audit-elf|bench|bench-check> [options]\n\
                  Options:\n\
                    --profile <profiles/*.toml>            Load declarative TOML system composition profile\n\
                    --board <rpi5|qemu-virt>               Override target board\n\
@@ -475,6 +518,16 @@ fn build_kernel(
     profile: &BuildProfile,
     mode: BuildMode,
 ) -> Result<PathBuf, XtaskError> {
+    build_kernel_in(root, profile, mode, &root.join("target"))
+}
+
+/// Build the kernel with cargo's output under `target_dir`.
+fn build_kernel_in(
+    root: &Path,
+    profile: &BuildProfile,
+    mode: BuildMode,
+    target_dir: &Path,
+) -> Result<PathBuf, XtaskError> {
     let linker_script = root.join("crates/kernel/linker-aarch64.ld");
     let rustflags = format!(
         "-C link-arg=-T{} -C relocation-model=pie -C link-arg=-pie -C link-arg=-z -C link-arg=relro -C link-arg=-z -C link-arg=now -C target-cpu={} -Z sanitizer=kcfi",
@@ -484,20 +537,23 @@ fn build_kernel(
 
     let features = profile.kernel_features().join(",");
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).env("RUSTFLAGS", rustflags).args([
-        "build",
-        "--package",
-        "newos-kernel",
-        "--no-default-features",
-        "--features",
-        &features,
-        "--target",
-        KERNEL_TARGET_TRIPLE,
-        "-Z",
-        "build-std=core,compiler_builtins",
-        "-Z",
-        "build-std-features=compiler-builtins-mem",
-    ]);
+    cmd.current_dir(root)
+        .env("RUSTFLAGS", rustflags)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .args([
+            "build",
+            "--package",
+            "newos-kernel",
+            "--no-default-features",
+            "--features",
+            &features,
+            "--target",
+            KERNEL_TARGET_TRIPLE,
+            "-Z",
+            "build-std=core,compiler_builtins",
+            "-Z",
+            "build-std-features=compiler-builtins-mem",
+        ]);
     if mode.is_release() {
         cmd.arg("--release");
     }
@@ -506,8 +562,7 @@ fn build_kernel(
         &format!("cargo build (newos-kernel {}/{features})", profile.cpu),
     )?;
 
-    Ok(root
-        .join("target")
+    Ok(target_dir
         .join(KERNEL_TARGET_TRIPLE)
         .join(mode.dir_name())
         .join("newos-kernel"))
@@ -544,6 +599,11 @@ fn build_user_elf(
         "-Z",
         "build-std-features=compiler-builtins-mem",
     ]);
+    if pkg == "newos-key-pd"
+        && let Some(keys) = AUTHORIZED_KEYS_OVERRIDE.get()
+    {
+        cmd.env("NEWOS_SSH_AUTHORIZED_KEYS", keys);
+    }
     if let Some(feats) = features {
         cmd.arg("--no-default-features");
         if !feats.is_empty() {
@@ -586,7 +646,60 @@ fn ensure_limine(root: &Path) -> Result<PathBuf, XtaskError> {
         ]);
         run_checked(&mut clone, "git clone limine")?;
     }
+    verify_limine(&limine_dir)?;
     Ok(limine_dir)
+}
+
+/// First whitespace-separated token of a successful command's standard output.
+fn first_output_token(cmd: &mut Command) -> Option<String> {
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
+/// Check a bootloader checkout against the pinned commit and file digest.
+fn check_limine_pin(commit: Option<&str>, efi_sha256: Option<&str>) -> Result<(), XtaskError> {
+    match commit {
+        Some(c) if c == LIMINE_COMMIT => {}
+        Some(c) => {
+            return Err(XtaskError::Verification(format!(
+                "limine checkout is at commit {c}, expected {LIMINE_COMMIT}"
+            )));
+        }
+        None => {
+            return Err(XtaskError::Verification(
+                "could not read the limine checkout's commit (is git installed?)".to_string(),
+            ));
+        }
+    }
+    match efi_sha256 {
+        Some(d) if d == LIMINE_EFI_SHA256 => Ok(()),
+        Some(d) => Err(XtaskError::Verification(format!(
+            "{EFI_FILENAME} has SHA-256 {d}, expected {LIMINE_EFI_SHA256}"
+        ))),
+        None => Err(XtaskError::Verification(format!(
+            "could not hash {EFI_FILENAME}: neither `sha256sum` nor `shasum` is available"
+        ))),
+    }
+}
+
+/// Refuse a bootloader that is not the pinned one: it runs before the kernel.
+fn verify_limine(limine_dir: &Path) -> Result<(), XtaskError> {
+    let commit = first_output_token(
+        Command::new("git")
+            .arg("-C")
+            .arg(limine_dir)
+            .args(["rev-parse", "HEAD"]),
+    );
+    let efi = limine_dir.join(EFI_FILENAME);
+    let digest = first_output_token(Command::new("sha256sum").arg(&efi))
+        .or_else(|| first_output_token(Command::new("shasum").args(["-a", "256"]).arg(&efi)));
+    check_limine_pin(commit.as_deref(), digest.as_deref())
 }
 
 /// Format a FAT32 EFI System Partition image from staged entries and wrap it in a UEFI GPT disk.
@@ -873,40 +986,11 @@ fn run_feature_matrix(root: &Path) -> Result<(), XtaskError> {
 }
 
 fn run_host_tests(root: &Path, mode: BuildMode) -> Result<(), XtaskError> {
+    // Exactly what a plain `cargo test` runs (the workspace's default members). A hand-kept
+    // package list here once left the end-to-end test package out, so this command passed
+    // while `cargo test` failed.
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).args([
-        "test",
-        "--package",
-        "newos-crypto",
-        "--package",
-        "newos-abi",
-        "--package",
-        "newos-kernel-core",
-        "--package",
-        "newos-shell-core",
-        "--package",
-        "newos-net",
-        "--package",
-        "newos-rng",
-        "--package",
-        "newos-wdt",
-        "--package",
-        "newos-gpio",
-        "--package",
-        "newos-board",
-        "--package",
-        "newos-storage",
-        "--package",
-        "newos-usb",
-        "--package",
-        "newos-gpu",
-        "--package",
-        "newos-ai",
-        "--package",
-        "newos-key-vault",
-        "--package",
-        "newos-ssh-proto",
-    ]);
+    cmd.current_dir(root).arg("test");
     if mode.is_release() {
         cmd.arg("--release");
     }
@@ -947,6 +1031,28 @@ fn run_miri_tests(root: &Path) -> Result<(), XtaskError> {
     // Note (`H5`): `newos-key-vault` and `newos-ssh-proto` run multi-minute ML-DSA/ML-KEM
     // lattice ops under Miri's interpreter; run them separately with `cargo +nightly miri test -p ...`.
     run_checked(&mut cmd, "cargo miri test")
+}
+
+/// Model-check the lock-free `SpscRing` with loom: every interleaving of producer and
+/// consumer within the preemption bound, including stale relaxed loads.
+///
+/// Built with `--cfg loom` into its own target directory, so it neither reuses nor disturbs
+/// the normal build.
+fn run_loom_tests(root: &Path) -> Result<(), XtaskError> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .env("RUSTFLAGS", "--cfg loom")
+        .env("CARGO_TARGET_DIR", root.join("target").join("loom"))
+        .args([
+            "test",
+            "--release",
+            "--package",
+            "newos-abi",
+            "--lib",
+            "--",
+            "loom_",
+        ]);
+    run_checked(&mut cmd, "cargo test --cfg loom (SpscRing model check)")
 }
 
 /// Run Kani bounded model checking proofs (`#[cfg(kani)]`) on `abi`, `kernel-core`, and `ssh`.
@@ -1034,6 +1140,10 @@ fn run_fuzz(root: &Path, args: &[String]) -> Result<(), XtaskError> {
         "fuzz_abi_ipc",
         "fuzz_aead_decrypt",
         "fuzz_gpt_profile",
+        "fuzz_ssh_server",
+        "fuzz_ssh_session",
+        "fuzz_caos_snapshot",
+        "fuzz_ipc_words",
     ];
     let mut seconds: u64 = 15;
     let mut selected: Vec<&str> = Vec::new();
@@ -1088,6 +1198,37 @@ fn run_chaos(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskE
     run_qemu(root, &profile, BootMode::AutomatedTest, mode)
 }
 
+/// On-target SSH login test: boot the full system with a throwaway authorized key and a
+/// loopback port forward on a free port, then log in with the in-tree client.
+fn run_ssh_test(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskError> {
+    let mut build = Command::new("cargo");
+    build
+        .current_dir(root)
+        .args(["build", "--package", "newos-ssh"]);
+    if mode.is_release() {
+        build.arg("--release");
+    }
+    run_checked(&mut build, "cargo build (newos-ssh client)")?;
+    let profile_dir = if mode.is_release() {
+        "release"
+    } else {
+        "debug"
+    };
+    let client = root.join("target").join(profile_dir).join("newos-ssh");
+
+    let work = root.join("target/ssh-test");
+    let keys = ssh_test::generate_keys(&client, &work)?;
+    AUTHORIZED_KEYS_OVERRIDE
+        .set(keys.authorized_pub.clone())
+        .map_err(|_| XtaskError::Cli("authorized-keys override was already set".to_string()))?;
+
+    let profile = resolve_profile(root, args, TargetBoard::QemuVirt)?;
+    let port = ssh_test::free_loopback_port()?;
+    let netdev_arg = format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22");
+    let qemu = qemu_command(root, &profile, BootMode::Interactive, mode, &netdev_arg)?;
+    ssh_test::run(&client, qemu, &work, &keys, port)
+}
+
 /// Audit compiled `AArch64` kernel & EL0 PD ELFs for W^X (zero RWX segments) and RELRO/PIE.
 fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskError> {
     let profile = resolve_profile(root, args, TargetBoard::QemuVirt)?;
@@ -1101,18 +1242,36 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
         let data =
             fs::read(path).map_err(|e| XtaskError::io(format!("read {}", path.display()), e))?;
         let report = audit_elf_bytes(name, &data)?;
-        let neon_note = if *name == "newos-kernel"
-            && let Ok(out) = Command::new("llvm-objdump")
+        // Every image is linked with a RELRO segment, and the loader enforces it.
+        if !report.has_relro {
+            return Err(XtaskError::ElfAudit {
+                binary: (*name).to_string(),
+                reason: "no PT_GNU_RELRO segment".into(),
+            });
+        }
+        let neon_note = if *name == "newos-kernel" {
+            // A check that cannot run is a failed check, not a skipped one.
+            let objdump = locate_llvm_tool("llvm-objdump");
+            let out = Command::new(&objdump)
                 .args(["-d", "--triple=aarch64-unknown-none"])
                 .arg(path)
                 .output()
-            && out.status.success()
-        {
-            let dis = String::from_utf8_lossy(&out.stdout);
-            let fp_hits = dis
-                .lines()
-                .filter(|l| l.contains("\tfmul\t") || l.contains("\tfadd\t"))
-                .count();
+                .map_err(|e| {
+                    XtaskError::io(
+                        format!(
+                            "failed to run {} (required by audit-elf)",
+                            objdump.display()
+                        ),
+                        e,
+                    )
+                })?;
+            if !out.status.success() {
+                return Err(XtaskError::CommandFailed {
+                    label: "llvm-objdump".into(),
+                    status: out.status,
+                });
+            }
+            let fp_hits = count_fp_arithmetic(&String::from_utf8_lossy(&out.stdout));
             if fp_hits > 0 {
                 return Err(XtaskError::ElfAudit {
                     binary: "newos-kernel".into(),
@@ -1133,6 +1292,74 @@ fn run_audit_elf(root: &Path, args: &[String], mode: BuildMode) -> Result<(), Xt
     Ok(())
 }
 
+/// Where an LLVM tool such as `llvm-objdump` lives.
+///
+/// The pinned toolchain's `llvm-tools` component is preferred: `rust-toolchain.toml` installs
+/// it everywhere, but rustup does not put it on `PATH`, so a bare `llvm-objdump` is only found
+/// on machines that happen to have a system LLVM package. Falls back to the bare name.
+fn locate_llvm_tool(tool: &str) -> PathBuf {
+    let rustc = |args: &[&str]| {
+        let out = Command::new("rustc").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    rustc(&["--print", "sysroot"])
+        .zip(rustc(&["-vV"]))
+        .and_then(|(sysroot, version)| {
+            let host = parse_rustc_host(&version)?;
+            Some(toolchain_llvm_tool_path(
+                Path::new(sysroot.trim()),
+                host,
+                tool,
+            ))
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(tool))
+}
+
+/// The `host:` triple from `rustc -vV` output.
+fn parse_rustc_host(version_verbose: &str) -> Option<&str> {
+    version_verbose
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+}
+
+/// Path of a tool shipped by the `llvm-tools` component of the toolchain at `sysroot`.
+fn toolchain_llvm_tool_path(sysroot: &Path, host: &str, tool: &str) -> PathBuf {
+    sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin")
+        .join(tool)
+}
+
+/// Floating-point arithmetic, comparison and conversion mnemonics the soft-float kernel must
+/// never contain. Saving and restoring a domain's FP registers (`stp`/`ldp` of `q` registers,
+/// `fmov` between general and FP registers, `msr fpcr`) is not arithmetic and is allowed.
+const FP_ARITHMETIC_MNEMONICS: &[&str] = &[
+    "fadd", "fsub", "fmul", "fdiv", "fmadd", "fmsub", "fnmadd", "fnmsub", "fnmul", "fsqrt", "fabs",
+    "fneg", "fcmp", "fcmpe", "fccmp", "fcsel", "fmax", "fmin", "fmaxnm", "fminnm", "scvtf",
+    "ucvtf", "fcvt", "fcvtzs", "fcvtzu", "fcvtas", "fcvtau", "fcvtms", "fcvtmu", "fcvtns",
+    "fcvtnu", "fcvtps", "fcvtpu", "frinta", "frinti", "frintm", "frintn", "frintp", "frintx",
+    "frintz",
+];
+
+/// Count disassembly lines whose mnemonic is floating-point arithmetic.
+fn count_fp_arithmetic(disassembly: &str) -> usize {
+    disassembly
+        .lines()
+        .filter(|line| {
+            // `   addr:  <hex bytes>  \tmnemonic\toperands`
+            line.split('\t')
+                .any(|field| FP_ARITHMETIC_MNEMONICS.contains(&field.trim()))
+        })
+        .count()
+}
+
 /// Run `newos-bench --json` and verify output is valid JSON containing non-zero finite metrics.
 fn run_bench_check(root: &Path) -> Result<(), XtaskError> {
     let output = Command::new("cargo")
@@ -1149,7 +1376,7 @@ fn run_bench_check(root: &Path) -> Result<(), XtaskError> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let metric_count = check_bench_json_output(&stdout)?;
     println!(
-        "[bench-check] newos-bench --json passed ({} bytes, {} numeric metric fields, 0 NaN/Inf)",
+        "[bench-check] newos-bench --json passed ({} bytes, {} metrics, all finite, not all zero)",
         stdout.len(),
         metric_count
     );
@@ -1180,24 +1407,52 @@ fn run_qemu_matrix(root: &Path, mode: BuildMode) -> Result<(), XtaskError> {
     Ok(())
 }
 
-/// Verify deterministic reproducible builds of `newos-kernel` (two builds produce identical bytes).
+/// Verify that two independent builds of `newos-kernel` are byte-identical. Each build
+/// starts from an empty target directory of its own: building twice into one directory only
+/// shows that cargo does not rebuild what is already there.
 fn run_repro_check(root: &Path, args: &[String], mode: BuildMode) -> Result<(), XtaskError> {
     let profile = resolve_profile(root, args, TargetBoard::QemuVirt)?;
-    let p1 = build_kernel(root, &profile, mode)?;
-    let b1 = fs::read(&p1).map_err(|e| XtaskError::io("read build 1", e))?;
-    let p2 = build_kernel(root, &profile, mode)?;
-    let b2 = fs::read(&p2).map_err(|e| XtaskError::io("read build 2", e))?;
-    if b1 != b2 {
-        return Err(XtaskError::Verification(
-            "repro-check FAILED: two builds of newos-kernel differed!".to_string(),
-        ));
+    let mut builds = Vec::new();
+    for name in ["repro-a", "repro-b"] {
+        let dir = root.join("target").join(name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| XtaskError::io(format!("failed to clean {}", dir.display()), e))?;
+        }
+        let elf = build_kernel_in(root, &profile, mode, &dir)?;
+        builds.push(fs::read(&elf).map_err(|e| XtaskError::io("read kernel build", e))?);
     }
-    let crc = gpt::crc32(&b1);
+    compare_repro_builds(&builds[0], &builds[1])?;
+    let crc = gpt::crc32(&builds[0]);
     println!(
-        "[repro-check] newos-kernel reproducible build OK (size={} bytes, crc32={crc:#010x})",
-        b1.len()
+        "[repro-check] newos-kernel: two clean builds are identical (size={} bytes, crc32={crc:#010x})",
+        builds[0].len()
     );
     Ok(())
+}
+
+/// Compare two kernel builds, reporting where they first differ.
+fn compare_repro_builds(a: &[u8], b: &[u8]) -> Result<(), XtaskError> {
+    if a == b {
+        return Ok(());
+    }
+    let first = a.iter().zip(b).position(|(x, y)| x != y);
+    Err(XtaskError::Verification(first.map_or_else(
+        || {
+            format!(
+                "repro-check FAILED: two clean builds of newos-kernel differ in size ({} and {} bytes)",
+                a.len(),
+                b.len()
+            )
+        },
+        |off| {
+            format!(
+                "repro-check FAILED: two clean builds of newos-kernel differ (sizes {} and {}, first difference at byte {off:#x})",
+                a.len(),
+                b.len()
+            )
+        },
+    )))
 }
 
 /// Nightly endurance soak: run `N` consecutive 4-core QEMU boot + chaos cycles.
@@ -1446,12 +1701,15 @@ fn run_qemu_automated(qemu: &mut Command) -> Result<(), XtaskError> {
     Ok(())
 }
 
-fn run_qemu(
+/// Build the boot disk and the QEMU command line for it. `netdev_arg` is the user-mode
+/// network backend, including any host port forward.
+fn qemu_command(
     root: &Path,
     profile: &BuildProfile,
     boot_mode: BootMode,
     mode: BuildMode,
-) -> Result<(), XtaskError> {
+    netdev_arg: &str,
+) -> Result<Command, XtaskError> {
     let disk_path = build_uefi_disk(root, profile, boot_mode, mode)?;
     let firmware = find_firmware()?;
     let disk_str = disk_path
@@ -1460,12 +1718,6 @@ fn run_qemu(
 
     let pflash_arg = format!("if=pflash,format=raw,readonly=on,file={firmware}");
     let boot_drive_arg = format!("if=none,id=bootdisk,format=raw,readonly=on,file={disk_str}");
-
-    // Bind SSH host forwarding strictly to loopback (`127.0.0.1`) and only in interactive mode (`N19`).
-    let netdev_arg = match boot_mode {
-        BootMode::Interactive => "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
-        BootMode::AutomatedTest => "user,id=net0",
-    };
 
     let mut qemu = Command::new("qemu-system-aarch64");
     qemu.args([
@@ -1499,6 +1751,21 @@ fn run_qemu(
         "-device",
         "virtio-blk-device,drive=bootdisk",
     ]);
+    Ok(qemu)
+}
+
+fn run_qemu(
+    root: &Path,
+    profile: &BuildProfile,
+    boot_mode: BootMode,
+    mode: BuildMode,
+) -> Result<(), XtaskError> {
+    // Bind SSH host forwarding strictly to loopback (`127.0.0.1`) and only in interactive mode (`N19`).
+    let netdev_arg = match boot_mode {
+        BootMode::Interactive => "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
+        BootMode::AutomatedTest => "user,id=net0",
+    };
+    let mut qemu = qemu_command(root, profile, boot_mode, mode, netdev_arg)?;
 
     match boot_mode {
         BootMode::Interactive => {
@@ -1685,12 +1952,75 @@ mod tests {
 
     #[test]
     fn check_bench_json_output_validates_json_and_rejects_nan() {
-        let ok = check_bench_json_output(r#"{"ns_per_op": 12.5, "ops_per_sec": 80000000}"#)
-            .expect("valid json");
-        assert_eq!(ok, 2);
+        let metric = |name: &str, value: &str| {
+            format!(r#"{{"category":"ipc","name":"{name}","value":{value},"unit":"ns/op"}}"#)
+        };
+        let report = |values: &[&str]| {
+            let items: Vec<String> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| metric(&format!("m{i}"), v))
+                .collect();
+            format!("{{\"metrics\":[{}]}}\n", items.join(","))
+        };
+        let mut good = vec!["12.50"; BENCH_MIN_METRICS];
+        good[3] = "0";
+        assert_eq!(
+            check_bench_json_output(&report(&good)).ok(),
+            Some(BENCH_MIN_METRICS)
+        );
+
         assert!(check_bench_json_output("plain text").is_err());
-        assert!(check_bench_json_output(r#"{"ns_per_op": NaN}"#).is_err());
-        assert!(check_bench_json_output(r#"{"ops_per_sec": Infinity}"#).is_err());
+        // The format the old check looked for is not what the tool prints.
+        assert!(
+            check_bench_json_output(r#"{"ns_per_op": 12.5, "ops_per_sec": 80000000}"#).is_err()
+        );
+        let mut nan = good.clone();
+        nan[0] = "NaN";
+        assert!(check_bench_json_output(&report(&nan)).is_err());
+        let mut inf = good.clone();
+        inf[0] = "inf";
+        assert!(check_bench_json_output(&report(&inf)).is_err());
+        let mut negative = good.clone();
+        negative[0] = "-1.00";
+        assert!(check_bench_json_output(&report(&negative)).is_err());
+        // Too few metrics, and metrics that are all zero.
+        assert!(check_bench_json_output(&report(&good[..BENCH_MIN_METRICS - 1])).is_err());
+        assert!(check_bench_json_output(&report(&vec!["0.00"; BENCH_MIN_METRICS])).is_err());
+    }
+
+    #[test]
+    fn fp_arithmetic_is_counted_but_register_moves_are_not() {
+        let dis = "ffff0000: 1e222820     \tfadd\ts0, s1, s2\n\
+                   ffff0004: 1e620020     \tscvtf\td0, w1\n\
+                   ffff0008: 1e602020     \tfcmp\td1, d0\n\
+                   ffff000c: ad000be1     \tstp\tq1, q2, [sp]\n\
+                   ffff0010: 9e670000     \tfmov\td0, x0\n\
+                   ffff0014: d51b4400     \tmsr\tFPCR, x0\n\
+                   ffff0018: 8b010000     \tadd\tx0, x0, x1\n";
+        assert_eq!(count_fp_arithmetic(dis), 3);
+        assert_eq!(count_fp_arithmetic(""), 0);
+    }
+
+    #[test]
+    fn a_bootloader_other_than_the_pinned_one_is_refused() {
+        assert!(check_limine_pin(Some(LIMINE_COMMIT), Some(LIMINE_EFI_SHA256)).is_ok());
+        let other_commit = "0".repeat(40);
+        assert!(check_limine_pin(Some(&other_commit), Some(LIMINE_EFI_SHA256)).is_err());
+        let other_digest = "0".repeat(64);
+        assert!(check_limine_pin(Some(LIMINE_COMMIT), Some(&other_digest)).is_err());
+        // A check that could not be made is a failure.
+        assert!(check_limine_pin(None, Some(LIMINE_EFI_SHA256)).is_err());
+        assert!(check_limine_pin(Some(LIMINE_COMMIT), None).is_err());
+    }
+
+    #[test]
+    fn differing_kernel_builds_are_reported_with_the_first_difference() {
+        assert!(compare_repro_builds(b"same", b"same").is_ok());
+        let err = compare_repro_builds(b"abcd", b"abXd").expect_err("must differ");
+        assert!(err.to_string().contains("0x2"), "{err}");
+        let err = compare_repro_builds(b"abc", b"abcd").expect_err("must differ");
+        assert!(err.to_string().contains("size"), "{err}");
     }
 
     #[test]
@@ -1704,6 +2034,35 @@ mod tests {
             assert!(tmp.exists());
         }
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn llvm_tools_are_looked_up_in_the_toolchain_before_path() {
+        let verbose = "rustc 1.99.0-nightly (abc 2026-11-20)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0-nightly\n";
+        assert_eq!(parse_rustc_host(verbose), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(parse_rustc_host("rustc 1.99.0\nhost: \n"), None);
+        assert_eq!(parse_rustc_host("no host line here"), None);
+        assert_eq!(
+            toolchain_llvm_tool_path(
+                Path::new("/opt/toolchain"),
+                "x86_64-unknown-linux-gnu",
+                "llvm-objdump"
+            ),
+            Path::new("/opt/toolchain/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump")
+        );
+        // On a machine with the pinned toolchain (every machine that can run this test),
+        // the component copy exists and is the one chosen.
+        let chosen = locate_llvm_tool("llvm-objdump");
+        assert!(
+            chosen.is_file() && chosen.components().count() > 1,
+            "expected the toolchain's llvm-objdump, got {}",
+            chosen.display()
+        );
+        // A tool that does not exist falls back to its bare name, to be looked up on PATH.
+        assert_eq!(
+            locate_llvm_tool("llvm-no-such-tool"),
+            Path::new("llvm-no-such-tool")
+        );
     }
 
     #[test]
@@ -1746,24 +2105,27 @@ mod tests {
             );
         }
 
-        // 3. Every other crate in crates/, xtask, and tests inherits workspace lints.
+        // 3. Every other crate in crates/ and experimental/, xtask, and tests inherits
+        //    workspace lints.
         let mut checked_members = 0usize;
-        for entry in fs::read_dir(root.join("crates")).expect("read crates/") {
-            let path = entry.expect("dir entry").path();
-            if !path.is_dir() {
-                continue;
+        for tree in ["crates", "experimental"] {
+            for entry in fs::read_dir(root.join(tree)).expect("read crate tree") {
+                let path = entry.expect("dir entry").path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if tree == "crates" && matches!(name, "hal" | "user-rt") {
+                    continue;
+                }
+                let manifest = fs::read_to_string(path.join("Cargo.toml"))
+                    .unwrap_or_else(|_| panic!("missing Cargo.toml in {}", path.display()));
+                assert!(
+                    manifest.contains("[lints]\nworkspace = true"),
+                    "{tree}/{name}/Cargo.toml must inherit `[lints] workspace = true`"
+                );
+                checked_members += 1;
             }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "hal" | "user-rt") {
-                continue;
-            }
-            let manifest = fs::read_to_string(path.join("Cargo.toml"))
-                .unwrap_or_else(|_| panic!("missing Cargo.toml in {}", path.display()));
-            assert!(
-                manifest.contains("[lints]\nworkspace = true"),
-                "crates/{name}/Cargo.toml must inherit `[lints] workspace = true`"
-            );
-            checked_members += 1;
         }
         assert!(checked_members >= 20, "expected >= 20 inheriting crates");
         for rel in ["xtask/Cargo.toml", "tests/Cargo.toml"] {
@@ -1774,15 +2136,21 @@ mod tests {
             );
         }
 
-        // 4. CI workflow enforces pedantic + nursery + -D warnings on all 3 Clippy jobs.
+        // 4. CI workflow enforces pedantic + nursery + -D warnings on every Clippy
+        //    invocation (host, EL1, EL1 with optional device features, EL0).
         let ci_yml =
             fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
         let clippy_gate_count = ci_yml
             .matches("-W clippy::pedantic -W clippy::nursery -D warnings")
             .count();
+        let clippy_invocations = ci_yml.matches("cargo clippy ").count();
+        assert!(
+            clippy_invocations >= 4,
+            "expected at least 4 CI clippy invocations"
+        );
         assert_eq!(
-            clippy_gate_count, 3,
-            "expected all 3 CI clippy invocations to enforce pedantic + nursery + -D warnings"
+            clippy_gate_count, clippy_invocations,
+            "every CI clippy invocation must enforce pedantic + nursery + -D warnings"
         );
     }
 }

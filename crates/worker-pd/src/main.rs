@@ -8,12 +8,46 @@
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
-use newos_abi::{CapId, SysError};
+use newos_abi::{CapId, SysError, worker_ipc};
 use newos_user_rt::IpcLogConsole;
 
 newos_user_rt::entry!(main);
 
 const CHAOS_FAULT_TRIGGER: u64 = 0xDEAD_C0DE;
+
+/// Bounded retries for the self-test call path, so a broken kernel fails the test instead of
+/// hanging the worker forever.
+const MAX_RETRIES: usize = 10_000;
+
+/// Make one `IpcCall` on the log endpoint and return what came back, for the supervisor's
+/// reply-right self-test.
+fn call_supervisor() -> u64 {
+    let mut result = worker_ipc::CALL_FAILED_BASE | SysError::WouldBlock as u64;
+    for _ in 0..MAX_RETRIES {
+        match newos_user_rt::ipc_call(CapId::BOOTSTRAP_LOG_EP, worker_ipc::CALL_WORD) {
+            Ok((_badge, reply)) => {
+                result = reply;
+                break;
+            }
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::yield_now();
+            }
+            Err(err) => {
+                result = worker_ipc::CALL_FAILED_BASE | err as u64;
+                break;
+            }
+        }
+    }
+    for _ in 0..MAX_RETRIES {
+        match newos_user_rt::ipc_send(CapId::BOOTSTRAP_LOG_EP, worker_ipc::CALL_DONE_WORD) {
+            Err(SysError::WouldBlock) => {
+                let _ = newos_user_rt::yield_now();
+            }
+            _ => break,
+        }
+    }
+    result
+}
 
 fn main() -> ! {
     let mut out = IpcLogConsole::<256>::new(CapId::BOOTSTRAP_LOG_EP);
@@ -24,6 +58,7 @@ fn main() -> ! {
     out.flush();
 
     let mut pending_reply: Option<u64> = None;
+    let mut last_call_result = 0u64;
 
     loop {
         match newos_user_rt::ipc_reply_recv(
@@ -36,7 +71,19 @@ fn main() -> ! {
                     // Deliberate EL0 hardware fault used by Phase 2 chaos-respawn self-tests.
                     newos_user_rt::trigger_user_fault();
                 }
-                pending_reply = Some(payload.wrapping_add(1));
+                pending_reply = match payload {
+                    worker_ipc::CMD_CALL_SUPERVISOR => {
+                        // Arrives as a plain send: there is nobody to reply to.
+                        last_call_result = call_supervisor();
+                        None
+                    }
+                    worker_ipc::CMD_QUERY_CALL_RESULT => Some(last_call_result),
+                    worker_ipc::CMD_PANIC => {
+                        // Self-test command: this domain exists to inject faults on request.
+                        panic!("worker-pd: panic requested by self-test")
+                    }
+                    _ => Some(payload.wrapping_add(1)),
+                };
             }
             Err(SysError::WouldBlock) => {
                 pending_reply = None;
@@ -61,5 +108,6 @@ fn main() -> ! {
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     let _ = newos_user_rt::ipc_log_write(CapId::BOOTSTRAP_LOG_EP, "[worker] PANIC in EL0\n");
-    newos_user_rt::thread_exit()
+    // Fault rather than exit: only a fault is reported to the supervisor.
+    newos_user_rt::trigger_user_fault()
 }

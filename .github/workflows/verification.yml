@@ -9,6 +9,10 @@ on:
     # Nightly full mutation, extended fuzzing & soak verification at 03:00 UTC
     - cron: "0 3 * * *"
 
+# Jobs only read the repository; none needs to write to it.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,7 +21,7 @@ jobs:
     name: Hard Line-Coverage Gate (cargo-llvm-cov)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain
         run: rustup show
       - name: Install cargo-llvm-cov
@@ -29,7 +33,7 @@ jobs:
           mkdir -p target/llvm-cov
           cargo xtask coverage --fail-under 75 --lcov
       - name: Upload LCOV coverage report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: lcov-coverage-report
@@ -39,7 +43,7 @@ jobs:
     name: Property, Chaos, Security, Stress, Regression, Doc & Bench-Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain
         run: rustup show
       - name: Run proptest, E2E SSH/Net, regression, chaos, and security/stress suites
@@ -59,7 +63,7 @@ jobs:
     name: Miri Undefined Behavior & Aliasing Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain + Miri
         run: |
           rustup show
@@ -67,11 +71,21 @@ jobs:
       - name: Run Miri across host-testable OS crates
         run: cargo xtask miri
 
+  loom-model-check:
+    name: Loom Model Check (lock-free SpscRing)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install pinned nightly toolchain
+        run: rustup show
+      - name: Model-check producer/consumer interleavings
+        run: cargo xtask loom
+
   elf-hardening-audit:
     name: AArch64 ELF Binary Hardening Audit (PIE & W^X)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain & AArch64 targets
         run: |
           rustup show
@@ -83,11 +97,11 @@ jobs:
           cargo xtask repro-check
 
   mutation-testing:
-    name: Mutation Testing (cargo-mutants)
+    name: Mutation Testing Report (cargo-mutants; surviving and timed-out mutants do not fail the build)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Install pinned nightly toolchain
@@ -105,8 +119,10 @@ jobs:
             cargo mutants --in-diff pr.diff
             rc=$?
             set -e
-            # Exit code 2 = surviving mutants (uploaded as report); any other non-zero is a real failure
-            if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then exit "$rc"; fi
+            # Exit code 2 = surviving mutants, 3 = mutants whose tests timed out (a mutant that
+            # makes a loop spin forever). Both are findings, uploaded in the report; any other
+            # non-zero code (failing baseline, usage or internal error) is a real failure.
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then exit "$rc"; fi
           else
             echo "Empty diff; skipping PR mutation check."
           fi
@@ -117,10 +133,11 @@ jobs:
           cargo mutants --package newos-wdt
           rc=$?
           set -e
-          # Exit code 2 = surviving mutants (uploaded as report); any other non-zero is a real failure
-          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then exit "$rc"; fi
+          # Exit code 2 = surviving mutants, 3 = mutants whose tests timed out; both are findings.
+          # Any other non-zero code is a real failure.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then exit "$rc"; fi
       - name: Upload mutants.out report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: mutants-report
@@ -130,7 +147,7 @@ jobs:
     name: LibFuzzer Smoke Suite (cargo-fuzz)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain
         run: rustup show
       - name: Install cargo-fuzz
@@ -147,7 +164,7 @@ jobs:
     name: 4-Core QEMU AArch64 All-Domain Chaos & Self-Healing
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned nightly toolchain & AArch64 targets
         run: |
           rustup show

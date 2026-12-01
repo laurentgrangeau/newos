@@ -26,6 +26,9 @@ newos-kernel-core = { path = "../crates/kernel-core" }
 newos-net = { path = "../crates/net" }
 newos-shell-core = { path = "../crates/shell-core" }
 newos-ssh-proto = { path = "../crates/ssh" }
+newos-key-vault = { path = "../crates/key-vault" }
+newos-rng = { path = "../crates/rng" }
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 xtask = { path = "../xtask" }
 
 [[bin]]
@@ -66,4 +69,24 @@ doc = false
 [[bin]]
 name = "fuzz_gpt_profile"
 path = "fuzz_targets/fuzz_gpt_profile.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ssh_server"
+path = "fuzz_targets/fuzz_ssh_server.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ssh_session"
+path = "fuzz_targets/fuzz_ssh_session.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_caos_snapshot"
+path = "fuzz_targets/fuzz_caos_snapshot.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ipc_words"
+path = "fuzz_targets/fuzz_ipc_words.rs"
 doc = false

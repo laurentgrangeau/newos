@@ -119,6 +119,13 @@ pub trait ShellHost {
     /// Read current system info (`online_cpus`, `domain_count`, `interactive_shell`).
     fn sys_info(&mut self) -> SysInfo;
 
+    /// Role of the protection domain in each slot, as the kernel reports it
+    /// ([`newos_abi::sys_info_roles`]). `0` means this host cannot tell (host-side
+    /// simulations), and `domains` then lists the two simulated domains.
+    fn domain_roles(&mut self) -> u32 {
+        0
+    }
+
     /// Non-blocking 1-byte console read (default: `Err(SysError::WouldBlock)`).
     ///
     /// # Errors
@@ -1247,6 +1254,18 @@ impl<H: ShellHost> Shell<H> {
     }
 }
 
+/// Image name of the protection domain that runs `role`.
+const fn domain_role_name(role: newos_abi::DomainRoleId) -> &'static str {
+    match role {
+        newos_abi::DomainRoleId::Supervisor => "newos-supervisor-pd",
+        newos_abi::DomainRoleId::Shell => "newos-shell-pd",
+        newos_abi::DomainRoleId::Worker => "newos-worker-pd",
+        newos_abi::DomainRoleId::Net => "newos-net-pd",
+        newos_abi::DomainRoleId::Key => "newos-key-pd",
+        newos_abi::DomainRoleId::Ssh => "newos-ssh-pd",
+    }
+}
+
 #[inline]
 fn sys_info_cached_with<H: ShellHost>(host: &mut H, cache: &mut Option<SysInfo>) -> SysInfo {
     *cache.get_or_insert_with(|| host.sys_info())
@@ -1468,6 +1487,21 @@ fn eval_producer_tokens_with<H: ShellHost>(
 
     match toks[0] {
         "domains" => {
+            // Ask the kernel which role runs in which slot. This is read afresh each time:
+            // domains come and go.
+            let roles = host.domain_roles();
+            if roles != 0 {
+                for slot in 0..newos_abi::sys_info_roles::MAX_SLOTS {
+                    if let Some(role) = newos_abi::sys_info_roles::decode(roles, slot) {
+                        stream.push(Record::Domain {
+                            id: slot as u64,
+                            el: 0,
+                            name: domain_role_name(role),
+                        });
+                    }
+                }
+                return true;
+            }
             let info = sys_info_cached_with(host, cached_sys_info);
             stream.push(Record::Domain {
                 id: 0,
@@ -1983,6 +2017,57 @@ mod tests {
         assert_eq!(sh.exec_line("domains"), ExecOutcome::Continue);
         assert_eq!(sh.exec_line("sys"), ExecOutcome::Continue);
         assert_eq!(sh.host().sys_info_syscalls, 1);
+    }
+
+    #[test]
+    fn domains_lists_what_the_kernel_reports_and_follows_changes() {
+        use newos_abi::DomainRoleId;
+        use newos_abi::sys_info_roles::encode;
+
+        struct KernelHost {
+            inner: MockHost,
+            roles: u32,
+        }
+        impl ShellHost for KernelHost {
+            fn write_debug(&mut self, s: &str) {
+                self.inner.write_debug(s);
+            }
+            fn sys_info(&mut self) -> SysInfo {
+                self.inner.sys_info()
+            }
+            fn domain_roles(&mut self) -> u32 {
+                self.roles
+            }
+        }
+
+        let roles = encode(0, DomainRoleId::Supervisor)
+            | encode(1, DomainRoleId::Shell)
+            | encode(3, DomainRoleId::Net)
+            | encode(5, DomainRoleId::Ssh);
+        let mut sh = Shell::new(KernelHost {
+            inner: MockHost::new(),
+            roles,
+        });
+        let stream = sh.eval_pipeline("domains");
+        let expected = [
+            (0, "newos-supervisor-pd"),
+            (1, "newos-shell-pd"),
+            (3, "newos-net-pd"),
+            (5, "newos-ssh-pd"),
+        ];
+        assert_eq!(stream.len(), expected.len());
+        for (record, (want_id, want_name)) in stream.items[..stream.len].iter().zip(expected) {
+            match record {
+                Record::Domain { id, name, .. } => {
+                    assert_eq!((*id, *name), (want_id, want_name));
+                }
+                _ => panic!("`domains` produced a record that is not a domain"),
+            }
+        }
+
+        // A domain that has gone is no longer listed: nothing is cached.
+        sh.host_mut().roles = encode(0, DomainRoleId::Supervisor);
+        assert_eq!(sh.eval_pipeline("domains").len(), 1);
     }
 
     #[test]

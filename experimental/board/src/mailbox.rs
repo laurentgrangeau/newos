@@ -1,7 +1,7 @@
 //! Raspberry Pi 5 (BCM2712) `VideoCore` Property Mailbox Driver.
 //!
 //! Physical MMIO page: `0x10_7C01_3000` (Mailbox registers start at offset `0x880`).
-//! Uses a 16-byte-aligned property buffer with explicit `dma_clean`/`dma_invalidate`.
+//! Uses a cache-line-aligned property buffer with explicit `dma_clean`/`dma_invalidate`.
 
 use crate::MmioDmaTransport;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -50,12 +50,21 @@ impl PowerState {
     }
 }
 
-/// 16-byte-aligned static DMA buffer for `VideoCore` Property Mailbox messages.
+/// Static DMA buffer for `VideoCore` Property Mailbox messages.
+///
+/// The mailbox needs 16-byte alignment (the low four address bits carry the channel). The
+/// buffer is aligned to, and fills, one 64-byte cache line, so cleaning or invalidating it
+/// never touches a neighbour's data.
 #[derive(Debug)]
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 pub struct MailboxBuf {
     words: [AtomicU32; 16],
 }
+
+const _: () = {
+    assert!(core::mem::align_of::<MailboxBuf>() == 64);
+    assert!(core::mem::size_of::<MailboxBuf>() == 64);
+};
 
 impl Default for MailboxBuf {
     fn default() -> Self {
@@ -64,7 +73,7 @@ impl Default for MailboxBuf {
 }
 
 impl MailboxBuf {
-    /// Create a zero-initialized 16-byte-aligned property mailbox buffer.
+    /// Create a zero-initialized property mailbox buffer.
     #[must_use]
     pub const fn new() -> Self {
         Self {

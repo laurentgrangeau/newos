@@ -6,7 +6,8 @@
 //! - **Raspberry Pi 5 (BCM2712):** Broadcom `iproc-rng200` (`0x10_7D20_8000`, zero DMA)
 //! - **QEMU `aarch64` `virt`:** Modern `VirtIO` 1.0+ MMIO RNG (`virtio-rng-device`, `device_id == 4`)
 //!
-//! Raw hardware entropy passes NIST SP 800-90B startup health tests (fail-closed),
+//! Raw hardware entropy passes fail-closed start-up sanity checks (SP 800-90B-style, not a
+//! validated SP 800-90B entropy source),
 //! is conditioned with FIPS 202 `SHAKE256`, and drives a fast-key-erasure `ChaCha20` CSPRNG.
 
 #[cfg(feature = "bcm2712")]
@@ -20,7 +21,8 @@ pub mod virtio;
 pub use bcm2712::Bcm2712Rng200;
 #[cfg(feature = "csprng")]
 pub use csprng::{
-    ConditionedCsprng, RESEED_INTERVAL_BYTES, SEED_BLOCK_BYTES, verify_entropy_health,
+    ConditionedCsprng, RESEED_INTERVAL_BYTES, RESEED_INTERVAL_REQUESTS, SEED_BLOCK_BYTES,
+    verify_entropy_health,
 };
 #[cfg(feature = "virtio")]
 pub use virtio::{VIRTIO_DEVICE_RNG, VIRTIO_MMIO_MAGIC, VirtioRngDevice, VirtioRngDma};
@@ -165,15 +167,27 @@ mod tests {
     struct MockBcm2712Transport {
         ctrl: AtomicU32,
         state: AtomicU32,
-        lockout: bool,
+        status: u32,
     }
 
     impl MockBcm2712Transport {
         fn new(seed: u32, lockout: bool) -> Self {
+            Self::with_status(
+                seed,
+                if lockout {
+                    bcm2712::INT_MASTER_FAIL_LOCKOUT
+                } else {
+                    0
+                },
+            )
+        }
+
+        /// A device whose interrupt-status register always reads `status`.
+        fn with_status(seed: u32, status: u32) -> Self {
             Self {
                 ctrl: AtomicU32::new(0),
                 state: AtomicU32::new(seed),
-                lockout,
+                status,
             }
         }
     }
@@ -182,11 +196,7 @@ mod tests {
         fn read32(&self, offset: u64) -> Result<u32, SysError> {
             match offset {
                 bcm2712::REG_CTRL => Ok(self.ctrl.load(Ordering::Relaxed)),
-                bcm2712::REG_INT_STATUS => Ok(if self.lockout {
-                    bcm2712::INT_MASTER_FAIL_LOCKOUT
-                } else {
-                    0
-                }),
+                bcm2712::REG_INT_STATUS => Ok(self.status),
                 bcm2712::REG_FIFO_COUNT => Ok(4),
                 bcm2712::REG_FIFO_DATA => {
                     // Deterministic high-entropy-looking SplitMix32 sequence for unit test
@@ -261,6 +271,19 @@ mod tests {
     }
 
     #[test]
+    fn bcm2712_statistical_test_failure_fails_closed() {
+        // The block's own statistical test reports a failure that a reset does not clear.
+        let mock = MockBcm2712Transport::with_status(0x1234_5678, bcm2712::INT_NIST_FAIL);
+        assert_eq!(
+            Bcm2712Rng200::init(&mock).err(),
+            Some(RngError::HardwareFault)
+        );
+        // Unrelated status bits do not stop the driver.
+        let mock = MockBcm2712Transport::with_status(0x1234_5678, 1 << 17);
+        assert!(Bcm2712Rng200::init(&mock).is_ok());
+    }
+
+    #[test]
     fn health_check_fails_closed_on_stuck_or_zero_entropy() {
         struct StuckSource(u8);
         impl EntropySource for StuckSource {
@@ -305,7 +328,7 @@ mod tests {
         let nonce = [
             0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
         ];
-        let block = csprng::chacha20_block(&key, 1, &nonce);
+        let block = newos_crypto::chacha20_poly1305::chacha20_block(&key, 1, &nonce);
         let expected_first_16 = [
             0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20,
             0x71, 0xc4,

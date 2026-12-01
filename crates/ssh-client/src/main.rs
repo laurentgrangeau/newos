@@ -1,8 +1,8 @@
-//! `SSHv2` CLI client (`newos-ssh`).
+//! Secure shell CLI client for `NewOS` (`newos-ssh`): SSH-framed, not `SSHv2`-interoperable.
 //!
 //! Enforces ONLY:
-//! - `mlkem1024-sha3-512` (NIST FIPS 203 ML-KEM-1024 + SHA3-512)
-//! - `ssh-mldsa87` (NIST FIPS 204 ML-DSA-87)
+//! - `mlkem1024-sha3-512@newos` (NIST FIPS 203 ML-KEM-1024 + SHA3-512)
+//! - `mldsa87@newos` (NIST FIPS 204 ML-DSA-87)
 //! - `chacha20-poly1305@openssh.com` + `kex-strict`
 //!
 //! Usage:
@@ -11,7 +11,7 @@
 
 use ml_dsa::{B32, Keypair, MlDsa87, SigningKey};
 use newos_key_vault::encode_base64_64;
-use newos_ssh_proto::{ClientState, SshClient, SshError};
+use newos_ssh_proto::{ClientState, HostKeyPolicy, SshClient, SshError};
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -20,7 +20,7 @@ use std::net::TcpStream;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 /// RAII wrapper ensuring secret key/seed buffers are always zeroized on normal return, error, or panic.
@@ -93,6 +93,9 @@ enum ClientError {
     MissingTarget,
     UnauthenticatedConnectionRefused,
     HostKeyMismatch,
+    InvalidFingerprint,
+    HandshakeTimedOut,
+    ServerStalled,
     UnexpectedEofDuringHandshake,
     SshProtocol {
         context: &'static str,
@@ -146,6 +149,11 @@ impl fmt::Display for ClientError {
                  (printed by newos-key-pd at boot) or `--insecure-no-host-key-check`",
             ),
             Self::HostKeyMismatch => f.write_str("HOST KEY FINGERPRINT MISMATCH — aborting!"),
+            Self::InvalidFingerprint => f.write_str(
+                "invalid `--fingerprint`: expected `SHA3-512:` followed by 86 base64 characters",
+            ),
+            Self::HandshakeTimedOut => f.write_str("handshake did not complete in time"),
+            Self::ServerStalled => f.write_str("server stopped accepting input"),
             Self::UnexpectedEofDuringHandshake => {
                 f.write_str("server closed connection during handshake")
             }
@@ -170,17 +178,20 @@ impl From<io::Error> for ClientError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostKeyPolicy<'a> {
-    PinFingerprint(&'a str),
-    InsecureNoCheck,
-}
+/// Longest time the client waits for the server to accept more input.
+const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Consecutive quiet reads (250 ms each) after the end of input before the client exits.
+const END_OF_INPUT_IDLE_READS: u32 = 6;
+
+/// Longest time the client waits for the handshake to complete.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConnectConfig<'a> {
     key_path: &'a str,
     port: u16,
-    host_key_policy: HostKeyPolicy<'a>,
+    host_key_policy: HostKeyPolicy,
     user: &'a str,
     host: &'a str,
 }
@@ -273,8 +284,8 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectConfig<'_>, ClientError>
     let target = target.ok_or(ClientError::MissingTarget)?;
     // Refuse to connect without authenticating the server host key unless explicitly bypassed (`N2`).
     let host_key_policy = match (expected_fp_b64, allow_insecure_no_fp) {
-        (Some(fp), _) => HostKeyPolicy::PinFingerprint(fp),
-        (None, true) => HostKeyPolicy::InsecureNoCheck,
+        (Some(fp), _) => HostKeyPolicy::Pinned(decode_fingerprint(fp)?),
+        (None, true) => HostKeyPolicy::InsecureAcceptAny,
         (None, false) => return Err(ClientError::UnauthenticatedConnectionRefused),
     };
     let (user, host) = target.split_once('@').unwrap_or(("newos", target));
@@ -287,19 +298,50 @@ fn parse_connect_args(args: &[String]) -> Result<ConnectConfig<'_>, ClientError>
     })
 }
 
-fn verify_host_fingerprint(
-    policy: HostKeyPolicy<'_>,
-    fp: &[u8; 64],
-) -> Result<String, ClientError> {
-    let b64 = encode_base64_64(fp);
-    let b64_str = std::str::from_utf8(&b64).expect("encode_base64_64 always emits ASCII");
-    if let HostKeyPolicy::PinFingerprint(want) = policy {
-        let want_clean = want.strip_prefix("SHA3-512:").unwrap_or(want);
-        if want_clean != b64_str {
-            return Err(ClientError::HostKeyMismatch);
+/// Decode a pinned host fingerprint: an optional `SHA3-512:` prefix followed by the unpadded
+/// standard base64 of the 64-byte digest (trailing `=` padding is tolerated).
+fn decode_fingerprint(text: &str) -> Result<[u8; 64], ClientError> {
+    const ENCODED_LEN: usize = 86;
+    let body = text
+        .strip_prefix("SHA3-512:")
+        .unwrap_or(text)
+        .trim_end_matches('=')
+        .as_bytes();
+    if body.len() != ENCODED_LEN {
+        return Err(ClientError::InvalidFingerprint);
+    }
+    let mut out = [0u8; 64];
+    let mut filled = 0usize;
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in body {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(ClientError::InvalidFingerprint),
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let slot = out.get_mut(filled).ok_or(ClientError::InvalidFingerprint)?;
+            *slot = (acc >> bits).to_le_bytes()[0];
+            filled += 1;
+            acc &= (1 << bits) - 1;
         }
     }
-    Ok(b64_str.to_string())
+    // 86 characters carry 516 bits: the last four must be zero for a canonical encoding.
+    if filled != out.len() || acc != 0 {
+        return Err(ClientError::InvalidFingerprint);
+    }
+    Ok(out)
+}
+
+fn fingerprint_text(fp: &[u8; 64]) -> String {
+    String::from_utf8_lossy(&encode_base64_64(fp)).into_owned()
 }
 
 /// Filter raw terminal escape/control sequences from remote output.
@@ -350,7 +392,7 @@ fn cmd_keygen(path_arg: Option<&str>) -> Result<(), ClientError> {
     drop(seed_hex);
 
     let pub_line = format!(
-        "ssh-mldsa87 {} newos-user\n",
+        "mldsa87@newos {} newos-user\n",
         encode_hex(pk_bytes.as_slice())
     );
     fs::write(&pub_path, &pub_line)
@@ -391,28 +433,39 @@ fn flush_client_tx(client: &mut SshClient, stream: &mut TcpStream) -> Result<(),
 fn run_handshake(
     client: &mut SshClient,
     stream: &mut TcpStream,
-    policy: HostKeyPolicy<'_>,
     cookie: [u8; 16],
     sign_rnd: &[u8; 32],
+    timeout: Duration,
 ) -> Result<(), ClientError> {
     let mut net_buf = [0u8; 4096];
     let mut shell_out = [0u8; 4096];
     let mut printed_fp = false;
+    let deadline = Instant::now() + timeout;
 
     while client.state() != ClientState::ShellOpen {
+        // A server that stops answering must not hold the client forever.
+        if Instant::now() >= deadline {
+            return Err(ClientError::HandshakeTimedOut);
+        }
         flush_client_tx(client, stream)?;
         match stream.read(&mut net_buf) {
             Ok(0) => return Err(ClientError::UnexpectedEofDuringHandshake),
             Ok(n) => {
                 let _ = client
                     .feed_rx(&net_buf[..n], cookie, *sign_rnd, &mut shell_out)
-                    .map_err(|source| ClientError::SshProtocol {
-                        context: "SSH protocol error",
-                        source,
+                    .map_err(|source| match source {
+                        // The engine compared the key with the pin before using it.
+                        SshError::HostKeyMismatch => ClientError::HostKeyMismatch,
+                        source => ClientError::SshProtocol {
+                            context: "SSH protocol error",
+                            source,
+                        },
                     })?;
                 if !printed_fp && let Some(fp) = client.host_fingerprint() {
-                    let b64_str = verify_host_fingerprint(policy, &fp)?;
-                    eprintln!("[newos-ssh] Host ML-DSA-87 fingerprint: SHA3-512:{b64_str}");
+                    eprintln!(
+                        "[newos-ssh] Host ML-DSA-87 fingerprint: SHA3-512:{}",
+                        fingerprint_text(&fp)
+                    );
                     printed_fp = true;
                 }
             }
@@ -425,18 +478,64 @@ fn run_handshake(
     Ok(())
 }
 
+/// What one read from the server produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerRead {
+    /// Bytes arrived and were processed.
+    Data,
+    /// Nothing arrived within the read timeout.
+    Idle,
+    /// The server closed the connection.
+    Closed,
+}
+
+/// Read once from the server, print any shell output, and send whatever the engine queued in
+/// response (window adjustments).
+fn pump_server_output(
+    client: &mut SshClient,
+    stream: &mut TcpStream,
+    cookie: [u8; 16],
+    sign_rnd: &[u8; 32],
+) -> Result<ServerRead, ClientError> {
+    let mut net_buf = [0u8; 4096];
+    let mut shell_out = [0u8; 4096];
+    match stream.read(&mut net_buf) {
+        Ok(0) => Ok(ServerRead::Closed),
+        Ok(r) => {
+            let out_n = client
+                .feed_rx(&net_buf[..r], cookie, *sign_rnd, &mut shell_out)
+                .map_err(|source| ClientError::SshProtocol {
+                    context: "SSH rx",
+                    source,
+                })?;
+            if out_n > 0 {
+                let mut clean = [0u8; 4096];
+                let clean_n = sanitize_terminal_output(&shell_out[..out_n], &mut clean);
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(&clean[..clean_n]);
+                let _ = stdout.flush();
+            }
+            flush_client_tx(client, stream)?;
+            Ok(ServerRead::Data)
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            Ok(ServerRead::Idle)
+        }
+        Err(e) => Err(ClientError::io("tcp read", e)),
+    }
+}
+
 fn run_shell_session(
     client: &mut SshClient,
     stream: &mut TcpStream,
     cookie: [u8; 16],
     sign_rnd: &[u8; 32],
 ) -> Result<(), ClientError> {
-    eprintln!("[newos-ssh] Connected (mlkem1024-sha3-512 + ssh-mldsa87 + chacha20-poly1305)");
+    eprintln!(
+        "[newos-ssh] Connected (mlkem1024-sha3-512@newos + mldsa87@newos + chacha20-poly1305)"
+    );
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
     let mut line = String::new();
-    let mut net_buf = [0u8; 4096];
-    let mut shell_out = [0u8; 4096];
 
     loop {
         line.clear();
@@ -444,39 +543,47 @@ fn run_shell_session(
             .read_line(&mut line)
             .map_err(|e| ClientError::io("stdin", e))?;
         if n == 0 {
+            // No more input (a pipe or file ended). Replies to the last commands may still
+            // be on their way: keep reading until the server has been quiet for a while.
+            let mut idle_reads = 0u32;
+            while idle_reads < END_OF_INPUT_IDLE_READS {
+                match pump_server_output(client, stream, cookie, sign_rnd)? {
+                    ServerRead::Data => idle_reads = 0,
+                    ServerRead::Idle => idle_reads += 1,
+                    ServerRead::Closed => return Ok(()),
+                }
+            }
             break;
         }
-        client
-            .send_shell_input(line.as_bytes())
-            .map_err(|source| ClientError::SshProtocol {
-                context: "send shell input",
-                source,
-            })?;
-        flush_client_tx(client, stream)?;
+        // The engine takes only what the server's window allows; the rest waits for the
+        // server to hand window back.
+        let mut rest = line.as_bytes();
+        let stall_deadline = Instant::now() + INPUT_STALL_TIMEOUT;
         loop {
-            match stream.read(&mut net_buf) {
-                Ok(0) => return Ok(()),
-                Ok(r) => {
-                    let out_n = client
-                        .feed_rx(&net_buf[..r], cookie, *sign_rnd, &mut shell_out)
-                        .map_err(|source| ClientError::SshProtocol {
-                            context: "SSH rx",
-                            source,
-                        })?;
-                    if out_n > 0 {
-                        let mut clean = [0u8; 4096];
-                        let clean_n = sanitize_terminal_output(&shell_out[..out_n], &mut clean);
-                        let _ = stdout.write_all(&clean[..clean_n]);
-                        let _ = stdout.flush();
-                    }
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
-                {
-                    break;
-                }
-                Err(e) => return Err(ClientError::io("tcp read", e)),
+            let taken =
+                client
+                    .send_shell_input(rest)
+                    .map_err(|source| ClientError::SshProtocol {
+                        context: "send shell input",
+                        source,
+                    })?;
+            rest = rest.get(taken..).unwrap_or_default();
+            flush_client_tx(client, stream)?;
+            if rest.is_empty() {
+                break;
+            }
+            if Instant::now() >= stall_deadline {
+                return Err(ClientError::ServerStalled);
+            }
+            if pump_server_output(client, stream, cookie, sign_rnd)? == ServerRead::Closed {
+                return Ok(());
+            }
+        }
+        loop {
+            match pump_server_output(client, stream, cookie, sign_rnd)? {
+                ServerRead::Data => {}
+                ServerRead::Idle => break,
+                ServerRead::Closed => return Ok(()),
             }
         }
     }
@@ -487,9 +594,10 @@ fn run_shell_session(
 fn create_ssh_client(
     user: &str,
     user_sk: Box<SigningKey<MlDsa87>>,
-    kem_seed: [u8; 64],
+    policy: HostKeyPolicy,
+    kem_seed: &[u8; 64],
 ) -> Box<SshClient> {
-    Box::new(SshClient::new(user, *user_sk, None, kem_seed))
+    Box::new(SshClient::new_with_policy(user, *user_sk, policy, kem_seed))
 }
 
 fn cmd_connect(args: &[String]) -> Result<(), ClientError> {
@@ -503,7 +611,7 @@ fn cmd_connect(args: &[String]) -> Result<(), ClientError> {
     let mut sign_rnd = ZeroizeGuard::new([0u8; 32]);
     fill_os_random(&mut *sign_rnd)?;
 
-    let mut client = create_ssh_client(cfg.user, user_sk, *kem_seed);
+    let mut client = create_ssh_client(cfg.user, user_sk, cfg.host_key_policy, &kem_seed);
     drop(kem_seed);
 
     let mut stream = TcpStream::connect((cfg.host, cfg.port))
@@ -513,9 +621,9 @@ fn cmd_connect(args: &[String]) -> Result<(), ClientError> {
     run_handshake(
         &mut client,
         &mut stream,
-        cfg.host_key_policy,
         cookie,
         &sign_rnd,
+        HANDSHAKE_TIMEOUT,
     )?;
     run_shell_session(&mut client, &mut stream, cookie, &sign_rnd)
 }
@@ -525,7 +633,8 @@ fn main() -> ExitCode {
     let res = match args.first().map(String::as_str) {
         Some("keygen") => cmd_keygen(args.get(1).map(String::as_str)),
         Some("-h" | "--help") | None => {
-            eprintln!("newos-ssh — SSHv2 Client (ML-KEM-1024 + ML-DSA-87)");
+            eprintln!("newos-ssh — NewOS secure shell client (ML-KEM-1024 + ML-DSA-87)");
+            eprintln!("SSH-framed; does not interoperate with SSHv2 servers or clients.");
             eprintln!("Usage:");
             eprintln!("  newos-ssh keygen [key_path]");
             eprintln!(
@@ -586,13 +695,14 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
 
         // Valid pinned fingerprint + custom port
+        let pin = format!("SHA3-512:{}", fingerprint_text(&[0x42u8; 64]));
         let args = s(&[
             "-i",
             "id_mldsa87",
             "-p",
             "2222",
             "--fingerprint",
-            "SHA3-512:abc",
+            pin.as_str(),
             "alice@10.0.2.15",
         ]);
         let cfg = parse_connect_args(&args).expect("valid pinned config");
@@ -601,7 +711,7 @@ mod tests {
             ConnectConfig {
                 key_path: "id_mldsa87",
                 port: 2222,
-                host_key_policy: HostKeyPolicy::PinFingerprint("SHA3-512:abc"),
+                host_key_policy: HostKeyPolicy::Pinned([0x42u8; 64]),
                 user: "alice",
                 host: "10.0.2.15",
             }
@@ -617,7 +727,19 @@ mod tests {
         let cfg_insec = parse_connect_args(&args_insec).expect("valid insecure opt-in");
         assert_eq!(cfg_insec.user, "newos");
         assert_eq!(cfg_insec.port, 22);
-        assert_eq!(cfg_insec.host_key_policy, HostKeyPolicy::InsecureNoCheck);
+        assert_eq!(cfg_insec.host_key_policy, HostKeyPolicy::InsecureAcceptAny);
+
+        // A fingerprint that is not a full digest is refused before any connection.
+        assert!(matches!(
+            parse_connect_args(&s(&[
+                "-i",
+                "id_mldsa87",
+                "--fingerprint",
+                "SHA3-512:abc",
+                "u@h"
+            ])),
+            Err(ClientError::InvalidFingerprint)
+        ));
 
         // Missing -i
         assert!(matches!(
@@ -649,28 +771,84 @@ mod tests {
     }
 
     #[test]
-    fn verify_host_fingerprint_enforces_pin_and_allows_insecure() {
-        let fp = [0x42u8; 64];
-        let b64_raw = encode_base64_64(&fp);
-        let b64 = std::str::from_utf8(&b64_raw).expect("base64 is ASCII");
-        let prefixed = format!("SHA3-512:{b64}");
+    fn fingerprint_decoding_inverts_encoding_and_rejects_malformed_text() {
+        let fp: [u8; 64] = core::array::from_fn(|i| {
+            u8::try_from(i)
+                .expect("index < 64")
+                .wrapping_mul(37)
+                .wrapping_add(11)
+        });
+        let text = fingerprint_text(&fp);
+        assert_eq!(decode_fingerprint(&text).ok(), Some(fp));
+        assert_eq!(
+            decode_fingerprint(&format!("SHA3-512:{text}")).ok(),
+            Some(fp)
+        );
+        assert_eq!(decode_fingerprint(&format!("{text}==")).ok(), Some(fp));
 
-        assert_eq!(
-            verify_host_fingerprint(HostKeyPolicy::PinFingerprint(b64), &fp).ok(),
-            Some(b64.to_string())
-        );
-        assert_eq!(
-            verify_host_fingerprint(HostKeyPolicy::PinFingerprint(&prefixed), &fp).ok(),
-            Some(b64.to_string())
-        );
-        assert!(matches!(
-            verify_host_fingerprint(HostKeyPolicy::PinFingerprint("SHA3-512:wrong"), &fp),
-            Err(ClientError::HostKeyMismatch)
-        ));
-        assert_eq!(
-            verify_host_fingerprint(HostKeyPolicy::InsecureNoCheck, &fp).ok(),
-            Some(b64.to_string())
-        );
+        // One changed character decodes to a different digest, never to the same one.
+        let first = if text.starts_with('A') { "B" } else { "A" };
+        let changed = format!("{first}{}", &text[1..]);
+        assert_ne!(decode_fingerprint(&changed).ok(), Some(fp));
+
+        for bad in [
+            String::new(),
+            "SHA3-512:wrong".to_string(),
+            format!("{text}x"),
+            text[..85].to_string(),
+            format!("{}*", &text[..85]),
+            // Non-zero bits after the 64th byte.
+            format!("{}/", &text[..85]),
+        ] {
+            assert!(
+                matches!(
+                    decode_fingerprint(&bad),
+                    Err(ClientError::InvalidFingerprint)
+                ),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn handshake_gives_up_when_the_server_never_answers() {
+        // The client engine and its keys do not fit the default test-thread stack.
+        let worker = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+                let port = listener.local_addr().expect("local addr").port();
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+                // Accept and stay silent, like a server that hangs after the TCP handshake.
+                let (_silent_peer, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(20)))
+                    .expect("read timeout");
+                let mut seed = B32::default();
+                seed.as_mut_slice().fill(7);
+                let user_sk = Box::new(SigningKey::<MlDsa87>::from_seed(&seed));
+                let mut client = create_ssh_client(
+                    "newos",
+                    user_sk,
+                    HostKeyPolicy::InsecureAcceptAny,
+                    &[9u8; 64],
+                );
+                let started = Instant::now();
+                let result = run_handshake(
+                    &mut client,
+                    &mut stream,
+                    [0u8; 16],
+                    &[0u8; 32],
+                    Duration::from_millis(300),
+                );
+                assert!(matches!(result, Err(ClientError::HandshakeTimedOut)));
+                assert!(started.elapsed() >= Duration::from_millis(300));
+                assert!(started.elapsed() < Duration::from_secs(20));
+            })
+            .expect("spawn test thread");
+        if let Err(panic) = worker.join() {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
@@ -713,7 +891,7 @@ mod tests {
         assert!(decode_hex_32(&seed_hex).is_ok());
 
         let pub_line = fs::read_to_string(&pub_path).expect("read public key");
-        assert!(pub_line.starts_with("ssh-mldsa87 "));
+        assert!(pub_line.starts_with("mldsa87@newos "));
 
         #[cfg(unix)]
         {

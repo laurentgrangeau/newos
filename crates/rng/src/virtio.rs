@@ -176,14 +176,17 @@ pub struct VirtioRngDevice<'a, T: RngTransport> {
     last_used_idx: u16,
 }
 
-impl<'a, T: RngTransport> VirtioRngDevice<'a, T> {
+impl<T: RngTransport> VirtioRngDevice<'_, T> {
     /// Initialize a scoped `VirtIO`-RNG v2 MMIO device (capability already scoped to the single slot).
+    ///
+    /// The device writes into `dma` for as long as it runs, so the memory must be `'static`.
+    /// Dropping the driver resets the device.
     ///
     /// # Errors
     /// Returns [`RngError::Sys`] if MMIO or DMA translation fails, [`RngError::DeviceNotFound`]
     /// if magic/version/device ID do not match, or [`RngError::HardwareFault`] if feature
     /// negotiation or queue setup fails.
-    pub fn init(transport: T, dma: &'a VirtioRngDma) -> Result<Self, RngError> {
+    pub fn init(transport: T, dma: &'static VirtioRngDma) -> Result<Self, RngError> {
         let magic = transport.read32(REG_MAGIC)?;
         let version = transport.read32(REG_VERSION)?;
         let device_id = transport.read32(REG_DEVICE_ID)?;
@@ -356,6 +359,13 @@ impl<'a, T: RngTransport> VirtioRngDevice<'a, T> {
     }
 }
 
+impl<T: RngTransport> Drop for VirtioRngDevice<'_, T> {
+    /// Reset the device so it stops using the queue and buffer.
+    fn drop(&mut self) {
+        let _ = self.transport.write32(REG_STATUS, 0);
+    }
+}
+
 impl<T: RngTransport> EntropySource for VirtioRngDevice<'_, T> {
     fn fill_entropy(&mut self, dst: &mut [u8]) -> Result<(), RngError> {
         let mut offset = 0;
@@ -374,6 +384,11 @@ impl<T: RngTransport> EntropySource for VirtioRngDevice<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Device memory must outlive the device, so each test owns a `static` block.
+    static TEST_DMA_DROP: VirtioRngDma = VirtioRngDma::new();
+    static TEST_DMA_1: VirtioRngDma = VirtioRngDma::new();
+    static TEST_DMA_2: VirtioRngDma = VirtioRngDma::new();
     use newos_abi::SysError;
 
     struct MockVirtioRngTransport<'a> {
@@ -384,6 +399,20 @@ mod tests {
         status: AtomicU32,
         dma: &'a VirtioRngDma,
         respond_on_notify: bool,
+    }
+
+    impl RngTransport for &MockVirtioRngTransport<'_> {
+        fn read32(&self, offset: u64) -> Result<u32, SysError> {
+            (**self).read32(offset)
+        }
+
+        fn write32(&self, offset: u64, val: u32) -> Result<(), SysError> {
+            (**self).write32(offset, val)
+        }
+
+        fn virt_to_phys<T>(&self, value: &T) -> Result<u64, SysError> {
+            (**self).virt_to_phys(value)
+        }
     }
 
     impl RngTransport for MockVirtioRngTransport<'_> {
@@ -436,18 +465,18 @@ mod tests {
 
     #[test]
     fn virtio_rng_init_rejects_bad_magic_version_and_device_id() {
-        let dma = VirtioRngDma::new();
+        let dma: &'static VirtioRngDma = &TEST_DMA_1;
         let bad_magic = MockVirtioRngTransport {
             magic: 0x1234,
             version: 2,
             device_id: VIRTIO_DEVICE_RNG,
             queue_max: QUEUE_SIZE_U32,
             status: AtomicU32::new(0),
-            dma: &dma,
+            dma,
             respond_on_notify: true,
         };
         assert_eq!(
-            VirtioRngDevice::init(bad_magic, &dma).err(),
+            VirtioRngDevice::init(bad_magic, dma).err(),
             Some(RngError::DeviceNotFound)
         );
 
@@ -457,11 +486,11 @@ mod tests {
             device_id: 1, // virtio-net, not rng
             queue_max: QUEUE_SIZE_U32,
             status: AtomicU32::new(0),
-            dma: &dma,
+            dma,
             respond_on_notify: true,
         };
         assert_eq!(
-            VirtioRngDevice::init(bad_dev, &dma).err(),
+            VirtioRngDevice::init(bad_dev, dma).err(),
             Some(RngError::DeviceNotFound)
         );
 
@@ -471,28 +500,46 @@ mod tests {
             device_id: VIRTIO_DEVICE_RNG,
             queue_max: QUEUE_SIZE_U32,
             status: AtomicU32::new(0),
-            dma: &dma,
+            dma,
             respond_on_notify: true,
         };
         assert_eq!(
-            VirtioRngDevice::init(legacy_ver, &dma).err(),
+            VirtioRngDevice::init(legacy_ver, dma).err(),
             Some(RngError::DeviceNotFound)
         );
     }
 
     #[test]
-    fn virtio_rng_fills_multi_chunk_entropy_and_scrubs_dma_buf() {
-        let dma = VirtioRngDma::new();
+    fn dropping_the_driver_resets_the_device() {
+        let dma: &'static VirtioRngDma = &TEST_DMA_DROP;
         let transport = MockVirtioRngTransport {
             magic: VIRTIO_MMIO_MAGIC,
             version: 2,
             device_id: VIRTIO_DEVICE_RNG,
             queue_max: QUEUE_SIZE_U32,
             status: AtomicU32::new(0),
-            dma: &dma,
+            dma,
             respond_on_notify: true,
         };
-        let mut dev = VirtioRngDevice::init(transport, &dma).expect("virtio-rng init");
+        let dev = VirtioRngDevice::init(&transport, dma).expect("virtio-rng init");
+        assert_ne!(transport.status.load(Ordering::Relaxed), 0);
+        drop(dev);
+        assert_eq!(transport.status.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn virtio_rng_fills_multi_chunk_entropy_and_scrubs_dma_buf() {
+        let dma: &'static VirtioRngDma = &TEST_DMA_2;
+        let transport = MockVirtioRngTransport {
+            magic: VIRTIO_MMIO_MAGIC,
+            version: 2,
+            device_id: VIRTIO_DEVICE_RNG,
+            queue_max: QUEUE_SIZE_U32,
+            status: AtomicU32::new(0),
+            dma,
+            respond_on_notify: true,
+        };
+        let mut dev = VirtioRngDevice::init(transport, dma).expect("virtio-rng init");
         // Empty fill succeeds cleanly
         dev.fill_entropy(&mut []).expect("empty fill");
 

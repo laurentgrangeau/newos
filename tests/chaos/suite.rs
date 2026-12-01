@@ -37,47 +37,6 @@ impl ChaosRng {
     }
 }
 
-/// Mirrors `supervisor-pd`'s restart-intensity & exponential-backoff policy for chaos testing.
-struct RestartSupervisorPolicy {
-    backoff_ms: [u64; 6],
-    restart_counts: [u32; 6],
-    window_start_ms: [u64; 6],
-    quarantined: [bool; 6],
-}
-
-impl RestartSupervisorPolicy {
-    const WINDOW_MS: u64 = 10_000;
-    const MAX_RESTARTS_IN_WINDOW: u32 = 5;
-
-    fn new() -> Self {
-        Self {
-            backoff_ms: [50; 6],
-            restart_counts: [0; 6],
-            window_start_ms: [0; 6],
-            quarantined: [false; 6],
-        }
-    }
-
-    /// Returns `Some(delay_ms)` if the domain should be respawned, or `None` if quarantined.
-    fn on_domain_fault(&mut self, role: DomainRoleId, now_ms: u64) -> Option<u64> {
-        let idx = role as usize;
-        if now_ms.saturating_sub(self.window_start_ms[idx]) >= Self::WINDOW_MS {
-            self.window_start_ms[idx] = now_ms;
-            self.restart_counts[idx] = 0;
-            self.backoff_ms[idx] = 50;
-            self.quarantined[idx] = false;
-        }
-        if self.restart_counts[idx] >= Self::MAX_RESTARTS_IN_WINDOW {
-            self.quarantined[idx] = true;
-            return None;
-        }
-        let delay = self.backoff_ms[idx];
-        self.backoff_ms[idx] = delay.saturating_mul(2).min(1_000);
-        self.restart_counts[idx] += 1;
-        Some(delay)
-    }
-}
-
 #[test]
 fn chaos_randomized_all_domain_fault_destroy_respawn_zero_leak_150_rounds() {
     const SEED: u64 = 0xC4A0_5E14_2026_1125;
@@ -241,31 +200,62 @@ fn chaos_spsc_ring_peer_respawn_notification_and_resync() {
 
 #[test]
 fn chaos_crash_loop_quarantine_and_exponential_backoff_protects_healthy_domains() {
-    let mut policy = RestartSupervisorPolicy::new();
+    // This drives the policy type `supervisor-pd` itself uses. (It used to drive a private
+    // copy kept in this file, so it could not notice a change in the real one.)
+    use newos_abi::supervision::{
+        INITIAL_BACKOFF_MS, MAX_RESTARTS_IN_WINDOW, RestartDecision, RestartPolicy,
+    };
+    const WINDOW_MS: u64 = 10_000;
+    const COOLDOWN_MS: u64 = 30_000;
+    let mut policy = RestartPolicy::new(WINDOW_MS, COOLDOWN_MS);
 
-    // Persistent crash loop on Ssh triggers exponential backoff: 50, 100, 200, 400, 800ms
-    let expected_delays = [50, 100, 200, 400, 800];
+    // A crash loop on Ssh backs off, doubling from the initial delay, for as many restarts
+    // as one window allows.
     let mut now = 1_000u64;
-    for &want in &expected_delays {
-        assert_eq!(policy.on_domain_fault(DomainRoleId::Ssh, now), Some(want));
+    let mut want = INITIAL_BACKOFF_MS;
+    for _ in 0..MAX_RESTARTS_IN_WINDOW {
+        assert_eq!(
+            policy.on_fault(DomainRoleId::Ssh, now),
+            RestartDecision::Respawn { delay_ms: want }
+        );
         now += want;
+        want *= 2;
     }
-    // 6th crash within 10s window MUST be quarantined (None)
-    assert_eq!(policy.on_domain_fault(DomainRoleId::Ssh, now), None);
-    assert!(policy.quarantined[DomainRoleId::Ssh as usize]);
-
-    // Healthy domain (`Net`) is NOT starved by `Ssh`'s quarantine!
-    assert_eq!(policy.on_domain_fault(DomainRoleId::Net, now), Some(50));
-
-    // Once the 10s window elapses, `Ssh` exits quarantine cleanly with reset backoff (50ms)
-    let after_window = now + RestartSupervisorPolicy::WINDOW_MS + 1;
+    // One more crash in the window opens the breaker, and it stays open.
     assert_eq!(
-        policy.on_domain_fault(DomainRoleId::Ssh, after_window),
-        Some(50)
+        policy.on_fault(DomainRoleId::Ssh, now),
+        RestartDecision::Tripped
     );
-    assert!(!policy.quarantined[DomainRoleId::Ssh as usize]);
+    assert!(policy.is_tripped(DomainRoleId::Ssh));
+    assert_eq!(
+        policy.on_fault(DomainRoleId::Ssh, now + 1),
+        RestartDecision::Tripped
+    );
 
-    // Verify all 6 DomainRoleIds are distinct and supervisor respawn bit is disjoint from fault mask
+    // A healthy domain is not held back by another role's open breaker.
+    assert_eq!(
+        policy.on_fault(DomainRoleId::Net, now),
+        RestartDecision::Respawn {
+            delay_ms: INITIAL_BACKOFF_MS
+        }
+    );
+    assert!(!policy.is_tripped(DomainRoleId::Net));
+
+    // No probe before the cooldown; exactly one after it, for the tripped role only.
+    let tripped_at = now;
+    assert_eq!(policy.take_due_probe(tripped_at + COOLDOWN_MS - 1), None);
+    assert_eq!(
+        policy.take_due_probe(tripped_at + COOLDOWN_MS),
+        Some(DomainRoleId::Ssh)
+    );
+    assert_eq!(policy.take_due_probe(tripped_at + COOLDOWN_MS), None);
+    assert!(!policy.is_tripped(DomainRoleId::Ssh));
+    // If the probe restart crashes again, the breaker reopens at once.
+    assert_eq!(
+        policy.on_fault(DomainRoleId::Ssh, tripped_at + COOLDOWN_MS + 5),
+        RestartDecision::Tripped
+    );
+
     assert_eq!(ALL_ROLES.len(), 6);
     assert_eq!(
         supervisor_notif::SUPERVISOR_RESPAWNED_BIT & supervisor_notif::FAULT_PD_MASK,

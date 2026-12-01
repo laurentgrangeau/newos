@@ -203,6 +203,8 @@ impl<const N: usize> Drop for BufferedConsole<N> {
 /// (`CapId::BOOTSTRAP_LOG_EP`) using 7-byte register-only fastpath IPC chunks.
 ///
 /// Yields and retries if the endpoint slot is temporarily full (`SysError::WouldBlock`).
+/// It never waits long: a domain must not stall because the console owner is busy. A line
+/// that cannot be delivered is given up; [`IpcLogConsole`] counts those and says so later.
 ///
 /// # Errors
 /// Returns [`SysError`] if `ep` is invalid, lacks `Rights::WRITE`, or remains full after retries.
@@ -240,6 +242,8 @@ pub struct IpcLogConsole<const N: usize = 256> {
     ep: CapId,
     buf: [u8; N],
     pos: usize,
+    /// Flushes that could not be delivered since the last one that was.
+    lost: u32,
 }
 
 impl<const N: usize> fmt::Debug for IpcLogConsole<N> {
@@ -259,16 +263,30 @@ impl<const N: usize> IpcLogConsole<N> {
             ep,
             buf: [0u8; N],
             pos: 0,
+            lost: 0,
         }
     }
 
+    /// Send the buffered text. If the console owner does not take it in time it is given
+    /// up, and the next flush that gets through is preceded by a note saying how many were
+    /// lost, so a gap in the log is visible instead of silent.
     pub fn flush(&mut self) {
-        if self.pos > 0 {
-            if let Ok(s) = core::str::from_utf8(&self.buf[..self.pos]) {
-                let _ = ipc_log_write(self.ep, s);
-            }
-            self.pos = 0;
+        if self.pos == 0 {
+            return;
         }
+        if self.lost > 0 {
+            let mut note = [0u8; newos_abi::log_ipc::LOST_NOTE_BYTES];
+            let text = newos_abi::log_ipc::lost_note(self.lost, &mut note);
+            if ipc_log_write(self.ep, text).is_ok() {
+                self.lost = 0;
+            }
+        }
+        let delivered = core::str::from_utf8(&self.buf[..self.pos])
+            .is_ok_and(|s| ipc_log_write(self.ep, s).is_ok());
+        if !delivered {
+            self.lost = self.lost.saturating_add(1);
+        }
+        self.pos = 0;
     }
 }
 
@@ -701,22 +719,37 @@ pub fn mmio_write32(mmio_cap: CapId, byte_offset: u64, val: u32) -> Result<(), S
     .map(|_| ())
 }
 
-/// Translate an EL0 reference's virtual address in `vspace_cap` to its physical address
-/// for EL0 DMA ring programming (`Rights::READ` on `VSpace` capability).
+/// Translate an EL0 reference's virtual address in `vspace_cap` to its physical address.
+///
+/// Used for DMA ring programming. Needs `Rights::READ` on the `VSpace` capability and
+/// `Rights::WRITE` on `iospace_cap`; the kernel pins the page for the caller before
+/// returning its address.
 ///
 /// # Errors
-/// Returns [`SysError`] if `vspace_cap` lacks `Rights::READ` or `value` is not mapped in EL0.
-pub fn virt_to_phys_with_cap<T>(vspace_cap: CapId, value: &T) -> Result<u64, SysError> {
+/// Returns [`SysError`] if a capability is missing or lacks rights, `value` is not mapped in
+/// EL0 as ordinary memory, or the pin table is full.
+pub fn virt_to_phys_with_cap<T>(
+    vspace_cap: CapId,
+    iospace_cap: CapId,
+    value: &T,
+) -> Result<u64, SysError> {
     let va = core::ptr::from_ref(value).addr() as u64;
-    raw_syscall(SyscallNumber::VirtToPhys, vspace_cap.raw(), va, 0, 0)
+    raw_syscall(
+        SyscallNumber::VirtToPhys,
+        vspace_cap.raw(),
+        va,
+        iospace_cap.raw(),
+        0,
+    )
 }
 
-/// Translate an EL0 reference's virtual address in `BOOTSTRAP_VSPACE` to its physical address.
+/// Translate an EL0 reference's virtual address to its physical address using
+/// `BOOTSTRAP_VSPACE` and `BOOTSTRAP_IOSPACE`.
 ///
 /// # Errors
-/// Returns [`SysError`] if `BOOTSTRAP_VSPACE` lacks `Rights::READ` or `value` is not mapped in EL0.
+/// See [`virt_to_phys_with_cap`].
 pub fn virt_to_phys<T>(value: &T) -> Result<u64, SysError> {
-    virt_to_phys_with_cap(CapId::BOOTSTRAP_VSPACE, value)
+    virt_to_phys_with_cap(CapId::BOOTSTRAP_VSPACE, CapId::BOOTSTRAP_IOSPACE, value)
 }
 
 /// Perform PAN-safe DMA cache maintenance on `value` via `vspace_cap` (`Rights::READ`).
@@ -1018,6 +1051,8 @@ pub struct SysInfo {
     pub online_cpus: u16,
     pub domain_count: u16,
     pub interactive_shell: bool,
+    /// Role of the domain in each slot ([`newos_abi::sys_info_roles`]).
+    pub domain_roles: u32,
 }
 
 /// Non-blocking 1-byte read from the debug serial console using an explicit `Console` cap (`Rights::READ`).
@@ -1044,6 +1079,7 @@ const fn decode_sys_info(raw: u64) -> SysInfo {
         online_cpus: (raw & 0xFFFF) as u16,
         domain_count: ((raw >> 16) & 0xFFFF) as u16,
         interactive_shell: ((raw >> 32) & 1) != 0,
+        domain_roles: ((raw >> newos_abi::sys_info_roles::SHIFT) & 0x00FF_FFFF) as u32,
     }
 }
 
@@ -1126,6 +1162,39 @@ pub fn dma_map(
     )
 }
 
+/// Pin `frame_cap` for DMA, map it Normal Non-Cacheable at page-aligned `vaddr`, and return
+/// it as a page of device words. Descriptor rings placed here need no cache maintenance.
+///
+/// Callers must never unmap `vaddr` or unpin the frame for the lifetime of the protection
+/// domain.
+///
+/// # Errors
+/// Returns [`SysError`] if `vaddr` is zero or misaligned, or `DmaMap` fails (missing rights,
+/// address already mapped, out of memory).
+pub fn dma_map_page(
+    iospace_cap: CapId,
+    frame_cap: CapId,
+    vaddr: u64,
+) -> Result<&'static newos_abi::dma::DmaPage, SysError> {
+    if (vaddr & 0xFFF) != 0 || vaddr == 0 {
+        return Err(SysError::InvalidArgument);
+    }
+    dma_map(
+        iospace_cap,
+        frame_cap,
+        newos_abi::DMA_FLAG_NON_CACHEABLE,
+        vaddr,
+    )?;
+    // SAFETY: `DmaMap` with `DMA_FLAG_NON_CACHEABLE` succeeded, so the kernel mapped one 4 KiB
+    // RAM frame read-write at the 4 KiB-aligned `vaddr` in the caller's address space; it
+    // refuses an address that is already mapped, so nothing else in this domain lives there.
+    // The mapping stays installed for `'static` (never unmapped, see above). `DmaPage` is
+    // `#[repr(C, align(4096))]` with `size_of == 4096` and consists solely of `AtomicU32`,
+    // for which every bit pattern is valid and for which writes by the device, or through
+    // another reference from a repeated call, are not data races.
+    Ok(unsafe { &*(vaddr as *const newos_abi::dma::DmaPage) })
+}
+
 /// Unpin a previously DMA-mapped `Frame` capability from `iospace_cap`.
 ///
 /// # Errors
@@ -1201,6 +1270,10 @@ macro_rules! forward_shell_host_syscalls {
                 domain_count: info.domain_count,
                 interactive_shell: info.interactive_shell,
             }
+        }
+
+        fn domain_roles(&mut self) -> u32 {
+            $crate::sys_info().domain_roles
         }
 
         fn ipc_send(

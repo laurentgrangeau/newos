@@ -14,13 +14,8 @@ default = [
     "userspace",
     "acpi",
     "mmio-wdt",
-    "mmio-gpio",
-    "mmio-mbox",
-    "mmio-thermal",
-    "mmio-rp1-uart",
-    "mmio-sdhci",
-    "mmio-xhci",
-    "mmio-v3d",
+    # The other `mmio-*` features grant the supervisor device windows for drivers under
+    # `experimental/`. Nothing in a boot image uses them, so they are off unless asked for.
 ]
 arch-aarch64 = []
 board-rpi5 = []

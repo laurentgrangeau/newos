@@ -71,17 +71,34 @@ fn t1_abi_rights_lattice_operations() {
 
 #[test]
 fn t1_abi_enum_from_u64_roundtrips() {
-    for raw in 0u64..=12 {
-        let obj = ObjectType::from_u64(raw).expect("valid ObjectType");
-        assert_eq!(obj as u64, raw);
+    // Scan instead of trusting a hand-kept upper bound: the old `1..=27` bound stayed put
+    // while fifteen system calls were added above it.
+    fn accepted(decode: impl Fn(u64) -> Option<u64>) -> Vec<u64> {
+        (0..=u64::from(u16::MAX))
+            .filter(|&raw| {
+                decode(raw).is_some_and(|back| {
+                    assert_eq!(back, raw, "{raw} decodes to a different value");
+                    true
+                })
+            })
+            .collect()
     }
-    for raw in 1u64..=27 {
-        let sc = SyscallNumber::from_u64(raw).expect("valid SyscallNumber");
-        assert_eq!(sc as u64, raw);
-    }
-    for raw in 1u64..=7 {
-        let err = SysError::from_u64(raw).expect("valid SysError");
-        assert_eq!(err as u64, raw);
+    assert_eq!(
+        accepted(|raw| ObjectType::from_u64(raw).map(|v| v as u64)),
+        (0..=12).collect::<Vec<u64>>()
+    );
+    assert_eq!(
+        accepted(|raw| SyscallNumber::from_u64(raw).map(|v| v as u64)),
+        (1..=42).collect::<Vec<u64>>()
+    );
+    assert_eq!(
+        accepted(|raw| SysError::from_u64(raw).map(|v| v as u64)),
+        (1..=7).collect::<Vec<u64>>()
+    );
+    for raw in [u64::MAX, 1 << 32, (1 << 32) | 1] {
+        assert_eq!(ObjectType::from_u64(raw), None);
+        assert_eq!(SyscallNumber::from_u64(raw), None);
+        assert_eq!(SysError::from_u64(raw), None);
     }
 }
 

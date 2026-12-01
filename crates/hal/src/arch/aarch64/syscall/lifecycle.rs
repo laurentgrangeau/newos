@@ -25,14 +25,17 @@ use super::arch_state::{FpState, TrapFrame, restore_fp_state, switch_ttbr0, writ
 use super::bootstrap::{find_boot_module, register_domain, reset_shared_rings_for_role};
 use super::domain::{DomainTable, ExecutionState, WaitState, wake_notif_waiter_locked};
 use super::irq::cleanup_orphaned_irqs;
+use super::mem_ops::{dma_pin_owner, zero_and_reclaim};
 use super::{
     DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, IS_QEMU_VIRT, MAX_DOMAINS, NET_MMIO_LEN,
     NET_MMIO_VIRT, RNG_MMIO_LEN, RNG_MMIO_VIRT, RUNTIME_UNTYPED, current_cpu_idx, domain_asid,
 };
+use crate::arch::aarch64::gic;
 use crate::arch::aarch64::paging::{self, ReclaimedFrameKind};
 #[cfg(feature = "userspace")]
 use crate::arch::aarch64::serial;
 use crate::arch::aarch64::smp;
+use newos_kernel_core::ipc::KernelIpcState;
 
 #[cfg(feature = "userspace")]
 const MAX_SUPERVISOR_RESPAWNS: u64 = 5;
@@ -155,6 +158,38 @@ fn quiesce_virtio_dma(dying_role: DomainRole) {
     }
 }
 
+/// Fail every domain blocked on an endpoint or notification that can no longer complete:
+/// a caller whose endpoint has no receiver left, a receiver or waiter whose object has no
+/// capability left. A failed caller's buffered call is removed from its endpoint and every
+/// reply right naming it is dropped, so nothing can later answer a call it is no longer
+/// waiting on. Caller MUST hold `DOMAINS -> IPC_STATE`.
+pub(super) fn fail_orphaned_waiters(table: &mut DomainTable, ipc: &mut KernelIpcState) {
+    for pd_id in 0..MAX_DOMAINS {
+        let Some(wait) = table.domains[pd_id].map(|d| d.wait) else {
+            continue;
+        };
+        let orphaned = match wait {
+            WaitState::WaitingReply { ep_id } => !ipc.has_live_endpoint_server(ep_id),
+            WaitState::WaitingRecv { ep_id } => !ipc.has_live_endpoint_cap(ep_id),
+            WaitState::WaitingNotif { notif_id, .. } => !ipc.has_live_notif_cap(notif_id),
+            WaitState::Runnable | WaitState::Sleeping { .. } => false,
+        };
+        if !orphaned {
+            continue;
+        }
+        if matches!(wait, WaitState::WaitingReply { .. }) {
+            ipc.clear_buffered_calls_from(pd_id);
+            let _ = table.fail_waiting_caller(pd_id);
+        } else if let Some(dom) = table.domains[pd_id].as_mut() {
+            dom.frame.x[0] = SysError::InvalidCapability as u64;
+            dom.frame.x[1] = 0;
+            dom.frame.x[2] = 0;
+            table.set_wait_state(pd_id, WaitState::Runnable);
+            let _ = table.sched.wake_slot(pd_id);
+        }
+    }
+}
+
 /// Tear down an exiting or fatally faulting non-root protection domain (`M4`):
 /// wake any waiting reply caller, unmap & reclaim its tracked mappings, clear its `CSpace`,
 /// and recycle its scheduler & domain slot. Caller MUST hold `DOMAINS` lock.
@@ -164,15 +199,10 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
     let Some(dying) = table.domains.get_mut(pd_id).and_then(Option::take) else {
         return;
     };
-    if let Some(client) = dying.reply_target
-        && let Some(client_dom) = table.domains.get_mut(client).and_then(Option::as_mut)
-        && matches!(client_dom.wait, WaitState::WaitingReply { .. })
-    {
-        client_dom.frame.x[0] = SysError::InvalidCapability as u64;
-        client_dom.frame.x[1] = 0;
-        client_dom.frame.x[2] = 0;
-        table.set_wait_state(client, WaitState::Runnable);
-        let _ = table.sched.wake_slot(client);
+    // Start a new incarnation of this slot: reply rights naming the dead domain as a caller
+    // are dropped, and the caller it still owed a reply (if any) is failed.
+    if let Some(owed) = table.replies.retire(pd_id) {
+        table.fail_reply_right(owed);
     }
 
     let ttbr0 = dying.ttbr0;
@@ -200,6 +230,23 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
     let mut batch = [None; 8];
     while mappings.drain_for_vspace(PhysAddr::new(ttbr0), &mut batch) > 0 {}
     quiesce_virtio_dma(dying_role);
+    // Release the dead domain's DMA pins so its frames and pin-table slots are not leaked.
+    // This is only safe once its device can no longer write to them. The kernel can stop
+    // QEMU's VirtIO devices itself; it cannot stop the RP1 Ethernet MAC, so on real hardware
+    // a dead `net-pd`'s pins are kept (and its pinned frames stay out of the free pool).
+    let device_stopped = IS_QEMU_VIRT.load(Ordering::Acquire) || dying_role != DomainRole::Net;
+    if device_stopped {
+        while let Some((pa, still_pinned)) = mappings.release_one_dma_pin_of(dma_pin_owner(pd_id)) {
+            // A frame whose last capability was deleted while it was pinned has no other
+            // path back to the free pool.
+            if !still_pinned
+                && !ipc.has_live_frame_cap(pa)
+                && let Ok(frame) = PhysFrame::from_aligned(pa)
+            {
+                let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
+            }
+        }
+    }
 
     let mut vs = paging::Aarch64VSpace::from_root_phys(ttbr0, hhdm);
     vs.reclaim_all_user_frames(|frame, kind| match kind {
@@ -207,52 +254,21 @@ pub(super) fn teardown_domain_locked(table: &mut DomainTable, pd_id: usize) {
             let _ = untyped.reclaim_frame(frame);
         }
         ReclaimedFrameKind::LeafRam => {
-            let pa = frame.start_addr();
-            if !ipc.has_live_frame_cap(pa)
-                && !mappings.has_mapping_for_phys(pa)
-                && !mappings.is_dma_pinned(pa)
-            {
-                let zeroer = paging::Aarch64VSpace::from_root_phys(ttbr0, hhdm);
-                zeroer.zero_frame(&frame);
-                mappings.clear_ever_written(pa);
-                let _ = untyped.reclaim_frame(frame);
+            if !ipc.has_live_frame_cap(frame.start_addr()) {
+                let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
             }
         }
     });
     let _ = ipc.clear_domain_cspace(pd_id, |phys, can_reclaim| {
-        if can_reclaim
-            && !mappings.has_mapping_for_phys(phys)
-            && !mappings.is_dma_pinned(phys)
-            && let Ok(frame) = PhysFrame::from_aligned(phys)
-        {
-            let zeroer = paging::Aarch64VSpace::from_root_phys(ttbr0, hhdm);
-            zeroer.zero_frame(&frame);
-            mappings.clear_ever_written(phys);
-            let _ = untyped.reclaim_frame(frame);
+        if can_reclaim && let Ok(frame) = PhysFrame::from_aligned(phys) {
+            let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
         }
     });
     drop(mappings);
     drop(untyped);
 
     // Wake any peers blocked on endpoints/notifications that lost their server or last cap (`M19`).
-    for other in 0..MAX_DOMAINS {
-        let Some(other_dom) = table.domains[other].as_mut() else {
-            continue;
-        };
-        let blocked_dead = match other_dom.wait {
-            WaitState::WaitingReply { ep_id } => !ipc.has_live_endpoint_server(ep_id),
-            WaitState::WaitingRecv { ep_id } => !ipc.has_live_endpoint_cap(ep_id),
-            WaitState::WaitingNotif { notif_id, .. } => !ipc.has_live_notif_cap(notif_id),
-            WaitState::Runnable | WaitState::Sleeping { .. } => false,
-        };
-        if blocked_dead {
-            other_dom.frame.x[0] = SysError::InvalidCapability as u64;
-            other_dom.frame.x[1] = 0;
-            other_dom.frame.x[2] = 0;
-            table.set_wait_state(other, WaitState::Runnable);
-            let _ = table.sched.wake_slot(other);
-        }
-    }
+    fail_orphaned_waiters(table, &mut ipc);
     // If `ssh-pd` died (panic or hardware fault), immediately notify `key-pd` and `net-pd`
     // via `RING_PEER_RESET_BIT` so `key-pd` closes `BOOTSTRAP_AUTH_GATE_EP` fail-closed (`M13`).
     if dying_role == DomainRole::Ssh {
@@ -331,6 +347,11 @@ pub(super) fn respawn_supervisor_fresh_vspace(frame: &mut TrapFrame) -> bool {
     {
         // Lock order: DOMAINS -> IPC_STATE -> RUNTIME_UNTYPED -> FRAME_MAPPINGS.
         let mut table = DOMAINS.lock();
+        // The old supervisor image is gone: whoever it owed a reply is failed, and no reply
+        // right minted for one of its calls can reach the new image.
+        if let Some(owed) = table.replies.retire(0) {
+            table.fail_reply_right(owed);
+        }
         let Some(sup) = table.domains[0].as_mut() else {
             return false;
         };
@@ -344,6 +365,7 @@ pub(super) fn respawn_supervisor_fresh_vspace(frame: &mut TrapFrame) -> bool {
         table.set_wait_state(0, WaitState::Runnable);
 
         let mut ipc = IPC_STATE.lock();
+        ipc.clear_buffered_calls_from(0);
         let _ = ipc.bind_bootstrap_vspace(0, new_root);
         let _ = ipc.notify_signal_id(1, newos_abi::supervisor_notif::SUPERVISOR_RESPAWNED_BIT);
 
@@ -357,15 +379,8 @@ pub(super) fn respawn_supervisor_fresh_vspace(frame: &mut TrapFrame) -> bool {
                 let _ = untyped.reclaim_frame(fr);
             }
             ReclaimedFrameKind::LeafRam => {
-                let pa = fr.start_addr();
-                if !ipc.has_live_frame_cap(pa)
-                    && !mappings.has_mapping_for_phys(pa)
-                    && !mappings.is_dma_pinned(pa)
-                {
-                    let zeroer = paging::Aarch64VSpace::from_root_phys(old_ttbr0, hhdm);
-                    zeroer.zero_frame(&fr);
-                    mappings.clear_ever_written(pa);
-                    let _ = untyped.reclaim_frame(fr);
+                if !ipc.has_live_frame_cap(fr.start_addr()) {
+                    let _ = zero_and_reclaim(&mut untyped, &mut mappings, fr);
                 }
             }
         });
@@ -477,6 +492,11 @@ pub(super) fn handle_domain_destroy(cur_pd: usize, a0: u64) -> Result<u64, SysEr
             target_dom.exec = ExecutionState::PendingDestroy { cpu_id };
             let _ = table.sched.block_slot(target_pd);
             drop(table);
+            // Interrupt the core that is running the target so it deschedules it now instead
+            // of at its next timer tick.
+            if cpu_id < 8 && cpu_id != current_cpu_idx() {
+                gic::send_sgi(gic::SGI_RESCHEDULE, 1u8 << cpu_id);
+            }
             smp::wake_idle_aps();
             Err(SysError::WouldBlock)
         }

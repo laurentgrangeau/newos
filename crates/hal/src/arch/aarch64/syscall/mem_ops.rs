@@ -10,9 +10,9 @@ use newos_kernel_core::memory::{
 };
 
 use super::arch_state::spec_barrier;
-use super::bootstrap::mmio_phys_to_virt;
+use super::bootstrap::{forget_shared_ring_frame, mmio_phys_to_virt};
 use super::{
-    DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, MAX_DMA_CACHE_LEN, MAX_DOMAINS,
+    DOMAINS, FRAME_MAPPINGS, HHDM_OFFSET, IPC_STATE, LOST_FRAMES, MAX_DMA_CACHE_LEN, MAX_DOMAINS,
     RUNTIME_UNTYPED, USER_ADDR_LIMIT, domain_asid,
 };
 use crate::arch::aarch64::paging::{self, UnmappedFrameKind};
@@ -25,6 +25,41 @@ pub(super) const fn resolve_vspace_root(root: PhysAddr, cur_ttbr0: u64) -> u64 {
     } else {
         cur_ttbr0
     }
+}
+
+/// DMA-pin owner tag for protection domain `pd_id`.
+#[inline]
+pub(super) fn dma_pin_owner(pd_id: usize) -> u8 {
+    u8::try_from(pd_id).unwrap_or(u8::MAX)
+}
+
+/// Zero `frame` and return it to the free pool, unless something can still reach it.
+///
+/// This is the one place a RAM frame that was visible to EL0 leaves use. It refuses frames
+/// that are still mapped anywhere or pinned for DMA, clears the frame's write history, and
+/// forgets it as a shared-ring frame. The caller must already have established that no live
+/// `Frame` capability names it. Returns `true` if the frame was released.
+pub(super) fn zero_and_reclaim(
+    untyped: &mut UntypedInventory,
+    mappings: &mut FrameMappingTracker<512>,
+    frame: PhysFrame,
+) -> bool {
+    let pa = frame.start_addr();
+    if mappings.has_mapping_for_phys(pa) || mappings.is_dma_pinned(pa) {
+        return false;
+    }
+    let hhdm = HHDM_OFFSET.load(Ordering::Acquire);
+    paging::Aarch64VSpace::from_current_ttbr1(hhdm).zero_frame(&frame);
+    mappings.clear_ever_written(pa);
+    forget_shared_ring_frame(pa);
+    if !untyped.reclaim_frame(frame) && LOST_FRAMES.fetch_add(1, Ordering::Relaxed) == 0 {
+        let mut s = serial::Pl011::new();
+        let _ = writeln!(
+            s,
+            "[newos-hal] WARNING: free-frame cache is full; freed frames are being lost"
+        );
+    }
+    true
 }
 
 /// Convert EL0 capability [`Rights`] to compile-time W^X-enforced [`PageAccess`].
@@ -145,6 +180,7 @@ struct DmaNcMapGuard<'a> {
     mappings: &'a mut FrameMappingTracker<512>,
     root_phys: PhysAddr,
     va: VirtAddr,
+    owner: u8,
     recorded: bool,
     committed: bool,
 }
@@ -155,12 +191,14 @@ impl<'a> DmaNcMapGuard<'a> {
         mappings: &'a mut FrameMappingTracker<512>,
         root_phys: PhysAddr,
         va: VirtAddr,
+        owner: u8,
     ) -> Self {
         Self {
             vspace,
             mappings,
             root_phys,
             va,
+            owner,
             recorded: false,
             committed: false,
         }
@@ -170,7 +208,7 @@ impl<'a> DmaNcMapGuard<'a> {
         self.mappings
             .record_with_access(self.root_phys, self.va, phys, PageAccess::ReadWrite)?;
         self.recorded = true;
-        self.mappings.pin_dma(phys)?;
+        self.mappings.pin_dma(phys, self.owner)?;
         Ok(())
     }
 
@@ -216,7 +254,11 @@ fn copy_from_user(ttbr0: u64, user_ptr: u64, len: u64, dst: &mut [u8]) -> Result
         let cur_va = user_ptr + copied as u64;
         let va = VirtAddr::new_canonical(cur_va)?;
         let (pa, flags) = vspace.translate(va).ok_or(SysError::InvalidArgument)?;
-        if flags.privilege() != PagePrivilege::User {
+        // Only RAM pages have a direct-map alias. A device page (`MmioMap`) must never be
+        // read through it: the alias may not be mapped at all, which would fault in EL1.
+        if flags.privilege() != PagePrivilege::User
+            || flags.cache_policy() == PageCachePolicy::DeviceNoCache
+        {
             return Err(SysError::InvalidArgument);
         }
         #[allow(clippy::cast_possible_truncation)]
@@ -302,6 +344,11 @@ pub(super) fn handle_dma_cache_op(
         {
             return Err(SysError::InsufficientRights);
         }
+        // Cache maintenance runs on the direct-map alias, which exists only for RAM. Reject
+        // device pages (`MmioMap`) instead of faulting in EL1 on an unmapped alias.
+        if flags.cache_policy() == PageCachePolicy::DeviceNoCache {
+            return Err(SysError::InvalidArgument);
+        }
         let hhdm_va = hhdm.wrapping_add(phys.raw().wrapping_add(page_off));
         match op {
             DmaCacheOp::Clean => paging::dma_clean_range(hhdm_va, chunk),
@@ -346,27 +393,44 @@ pub(super) fn handle_mmio_write32(
     Ok(0)
 }
 
+/// Translate one of the caller's own pages to its physical address for device programming.
+///
+/// A physical address is only useful for pointing a device at memory, so the caller must
+/// hold an `IoSpace` (`a2`) as well as `READ` on its `VSpace`, and the page is pinned for the
+/// caller before its address is returned: a frame whose address a domain has learned cannot
+/// be reclaimed and handed to someone else while that domain lives. There is no IOMMU, so
+/// this does not stop a domain that drives a DMA-capable device from programming some other
+/// address; such domains are part of the trusted computing base.
 pub(super) fn handle_virt_to_phys(
     cur_pd: usize,
     cur_ttbr0: u64,
     a0: u64,
     a1: u64,
+    a2: u64,
 ) -> Result<u64, SysError> {
     if a1 == 0 || a1 >= USER_ADDR_LIMIT {
         return Err(SysError::InvalidArgument);
     }
-    let root = IPC_STATE
-        .lock()
-        .validate_vspace_for(cur_pd, CapId::new(a0), Rights::READ)?;
+    let root = {
+        let ipc = IPC_STATE.lock();
+        let _iospace_id = ipc.validate_iospace_for(cur_pd, CapId::new(a2), Rights::WRITE)?;
+        ipc.validate_vspace_for(cur_pd, CapId::new(a0), Rights::READ)?
+    };
     let root_phys = resolve_vspace_root(root, cur_ttbr0);
     let hhdm = HHDM_OFFSET.load(Ordering::Acquire);
     let vspace = paging::Aarch64VSpace::from_root_phys(root_phys, hhdm);
     let va = VirtAddr::new_canonical(a1)?;
-    vspace
+    let (pa, flags) = vspace
         .translate(va)
         .filter(|(_, flags)| flags.privilege() == PagePrivilege::User)
-        .map(|(pa, _)| pa.raw())
-        .ok_or(SysError::InvalidArgument)
+        .ok_or(SysError::InvalidArgument)?;
+    // Device windows are not DMA memory.
+    if flags.cache_policy() == PageCachePolicy::DeviceNoCache {
+        return Err(SysError::InvalidArgument);
+    }
+    let page = PhysAddr::new(pa.raw() & !(PAGE_SIZE - 1));
+    FRAME_MAPPINGS.lock().pin_dma(page, dma_pin_owner(cur_pd))?;
+    Ok(pa.raw())
 }
 
 pub(super) fn handle_map_page(
@@ -445,14 +509,9 @@ pub(super) fn handle_unmap_page(
     if kind == UnmappedFrameKind::Ram {
         let pa = frame.start_addr();
         let _ = mappings.remove(PhysAddr::new(root_phys), va);
-        if !ipc.has_live_frame_cap(pa)
-            && !mappings.has_mapping_for_phys(pa)
-            && !mappings.is_dma_pinned(pa)
-        {
+        if !ipc.has_live_frame_cap(pa) {
             // Zero exclusively reclaimed physical frame immediately (zero-on-free).
-            vspace.zero_frame(&frame);
-            mappings.clear_ever_written(pa);
-            let _ = untyped.reclaim_frame(frame);
+            let _ = zero_and_reclaim(&mut untyped, &mut mappings, frame);
         }
     }
     Ok(0)
@@ -588,12 +647,17 @@ pub(super) fn handle_dma_map(
             PageCachePolicy::NormalNonCacheable,
         );
         vspace.map_4k(va, frame_obj, nc_flags, &mut untyped)?;
-        let mut guard =
-            DmaNcMapGuard::new(&mut vspace, &mut mappings, PhysAddr::new(cur_ttbr0), va);
+        let mut guard = DmaNcMapGuard::new(
+            &mut vspace,
+            &mut mappings,
+            PhysAddr::new(cur_ttbr0),
+            va,
+            dma_pin_owner(cur_pd),
+        );
         guard.record_and_pin(phys)?;
         guard.commit();
     } else {
-        mappings.pin_dma(phys)?;
+        mappings.pin_dma(phys, dma_pin_owner(cur_pd))?;
     }
     Ok(phys.raw())
 }
@@ -603,6 +667,6 @@ pub(super) fn handle_dma_unmap(cur_pd: usize, a0: u64, a1: u64) -> Result<u64, S
     let _iospace_id = ipc.validate_iospace_for(cur_pd, CapId::new(a0), Rights::WRITE)?;
     let phys = ipc.validate_frame_for(cur_pd, CapId::new(a1), Rights::READ)?;
     drop(ipc);
-    FRAME_MAPPINGS.lock().unpin_dma(phys);
+    FRAME_MAPPINGS.lock().unpin_dma(phys, dma_pin_owner(cur_pd));
     Ok(0)
 }

@@ -10,7 +10,9 @@ use newos_key_vault::KeyVault;
 use newos_rng::EntropySource;
 use newos_shell_core::shell::{Shell, ShellHost, SysInfo};
 use newos_ssh_proto::wire::MAX_PACKET_BODY;
-use newos_ssh_proto::{ClientState, KeyVaultClient, SshClient, SshError, SshServer};
+use newos_ssh_proto::{
+    ClientState, HostKeyPolicy, KexSignature, KeyVaultClient, SshClient, SshError, SshServer,
+};
 use newos_storage::{BlockDevice, SECTOR_SIZE, read_caos_snapshot, write_caos_snapshot};
 
 /// Bridges `newos-ssh-proto::KeyVaultClient` directly to the real `newos-key-vault::KeyVault`.
@@ -36,10 +38,14 @@ impl<E: EntropySource> KeyVaultClient for RealKeyVaultAdapter<E> {
         Ok(out)
     }
 
-    fn sign_kex_hash(&mut self, hash64: &[u8; 64]) -> Result<[u8; MLDSA87_SIG_BYTES], SshError> {
+    fn sign_kex_hash(&mut self, transcript_hash: &[u8; 64]) -> Result<KexSignature, SshError> {
         self.clock_ms += 1_000;
         self.vault
-            .sign_kex_hash(hash64, self.clock_ms)
+            .sign_kex_hash(transcript_hash, self.clock_ms)
+            .map(|signed| KexSignature {
+                signature: signed.signature,
+                nonce: signed.nonce,
+            })
             .map_err(|_| SshError::VaultError)
     }
 
@@ -142,7 +148,7 @@ fn run_e2e_full_pq_ssh() {
     client_public_key.copy_from_slice(client_signing_key.verifying_key().encode().as_slice());
     let authorized: &'static [[u8; MLDSA87_PK_BYTES]] = Box::leak(Box::new([client_public_key]));
 
-    // 2. Initialize real KeyVault backed by NIST SP 800-90B conditioned CSPRNG
+    // 2. Initialize real KeyVault backed by SP 800-90B-style conditioned CSPRNG
     let vault = KeyVault::new(SplitMixHwTrng(0xDEAD_BEEF_1234), b"e2e-ssh-net", authorized)
         .expect("KeyVault init");
     let expected_fp = sha3_512(vault.host_public_key());
@@ -150,11 +156,11 @@ fn run_e2e_full_pq_ssh() {
 
     // 3. Complete full ML-KEM-1024 + ML-DSA-87 + ChaCha20-Poly1305 handshake
     let mut server = Box::new(SshServer::new());
-    let mut client = Box::new(SshClient::new(
+    let mut client = Box::new(SshClient::new_with_policy(
         "newos",
         client_signing_key,
-        Some(expected_fp),
-        [0x33u8; 64],
+        HostKeyPolicy::Pinned(expected_fp),
+        &[0x33u8; 64],
     ));
     let mut s_shell_in = [0u8; 512];
     let mut c_shell_out = [0u8; 512];

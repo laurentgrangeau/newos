@@ -1,5 +1,17 @@
 # NewOS Full-Codebase Rust Engineering Audit & Verification Report
 
+> **Historical document: do not rely on its verdicts.** This is a self-assessment written
+> alongside the code on 2026-11-26. It measures style and lint compliance, and its "PASS"
+> entries are not evidence that the code is correct. A later independent review found
+> defects in code this report rates as passing, among them: reply rights that survived a
+> domain respawn, panics that were never reported to the supervisor, shell output dropped
+> over the secure shell, a listener that never served a second connection, and shared-ring
+> frames missing at first boot. Those are fixed in the commits that follow this report.
+>
+> Details below are also out of date: the test counts have changed, and `gpio`, `board`,
+> `storage`, `usb`, `gpu` and `ai` now live under `experimental/` rather than `crates/`.
+> The text below is kept unchanged as a record.
+
 **Repository**: `/Users/laurentgrangeau/Development/github.com/laurentgrangeau/newos`
 **Audit Date**: 2026-11-26
 **Rust Toolchain (Local Verification)**: `rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)` / `cargo 1.100.0` (Edition 2024)

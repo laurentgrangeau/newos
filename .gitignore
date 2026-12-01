@@ -10,3 +10,5 @@
 authorized_keys.mldsa87
 id_mldsa87
 id_mldsa87.pub
+# Build-time host-key seed (private key material; never commit)
+host_key.seed

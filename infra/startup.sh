@@ -49,9 +49,17 @@ export RUSTUP_HOME="/opt/rust/rustup"
 export CARGO_HOME="/opt/rust/cargo"
 mkdir -p "${RUSTUP_HOME}" "${CARGO_HOME}"
 
+# rustup-init is fetched as a pinned release and checked against a pinned digest before it
+# runs as root. (The toolchain it then installs is verified by rustup itself.)
+RUSTUP_VERSION="1.29.3"
+RUSTUP_INIT_SHA256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 RUSTUP_INIT="$(mktemp)"
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "${RUSTUP_INIT}"
-sh "${RUSTUP_INIT}" -y --no-modify-path --default-toolchain nightly-2026-11-21
+curl --proto '=https' --tlsv1.2 -sSf \
+  "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+  -o "${RUSTUP_INIT}"
+echo "${RUSTUP_INIT_SHA256}  ${RUSTUP_INIT}" | sha256sum --check --strict -
+chmod 0700 "${RUSTUP_INIT}"
+"${RUSTUP_INIT}" -y --no-modify-path --default-toolchain nightly-2026-11-21
 rm -f "${RUSTUP_INIT}"
 
 export PATH="${PATH}:${CARGO_HOME}/bin"

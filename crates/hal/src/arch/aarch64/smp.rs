@@ -95,6 +95,11 @@ pub fn bring_up_aps() -> usize {
         if cpu.mpidr == bsp_mpidr {
             continue;
         }
+        // Per-CPU state (domain table, kernel stacks, idle mask) has `MAX_CPUS` slots. Leave
+        // any further cores parked in firmware rather than letting two share a slot.
+        if target_online >= super::syscall::MAX_CPUS {
+            continue;
+        }
         cpu.bootstrap(ap_entry, next_cpu_id);
         next_cpu_id += 1;
         target_online += 1;
@@ -137,9 +142,9 @@ extern "C" fn ap_sched_trampoline() -> ! {
 unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     let cpu_id = info.extra_argument();
     super::set_cpu_id(cpu_id);
+    super::install_vectors();
     super::probe_and_enable_cpu_hardening();
     super::syscall::enable_fp_simd();
-    super::install_vectors();
     super::gic::init_secondary();
     let actual_id = super::get_cpu_id();
     if actual_id != cpu_id {
@@ -159,19 +164,38 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
 
     // Wait in low-power WFI until BSP finishes early boot and signals EL0 userspace ready.
-    while !USERSPACE_READY.load(Ordering::Acquire) {
-        // SAFETY: Secondary ARM64 core parks in low-power WFI until woken by an SGI/IRQ.
+    // The flag is checked with IRQs masked: `wfi` still wakes on a pending masked interrupt,
+    // so a wakeup SGI that arrives between the check and the `wfi` is not lost.
+    loop {
+        // SAFETY: Masking EL1 IRQs on this core around the readiness check.
         unsafe {
-            asm!("wfi", options(nomem, nostack));
+            asm!("msr daifset, #2", options(nomem, nostack));
         }
+        if USERSPACE_READY.load(Ordering::Acquire) {
+            break;
+        }
+        // SAFETY: Park in WFI with IRQs masked, then unmask briefly to service what woke us.
+        unsafe {
+            asm!(
+                "dsb sy",
+                "wfi",
+                "msr daifclr, #2",
+                "isb",
+                options(nomem, nostack)
+            );
+        }
+    }
+    // SAFETY: Unmask EL1 IRQs again; the scheduler entry masks them itself when it needs to.
+    unsafe {
+        asm!("msr daifclr, #2", options(nomem, nostack));
     }
 
     // Enter multi-core EL0 scheduler on this secondary Cortex-A76 core, pivoting to the
     // per-CPU guarded EL1 kernel stack when provisioned.
     let cpu_idx = usize::try_from(cpu_id).unwrap_or(usize::MAX);
     if let Some(top) = super::guarded_el1_stack_top(cpu_idx) {
-        // SAFETY: `top` is a 16-byte-aligned 32 KiB mapped stack with an unmapped 4 KiB guard
-        // page beneath it, and `ap_sched_trampoline` never returns.
+        // SAFETY: `top` is the 16-byte-aligned top of this CPU's mapped kernel stack with an
+        // unmapped guard beneath it, and `ap_sched_trampoline` never returns.
         unsafe { super::pivot_sp_and_jump(top.get(), ap_sched_trampoline) }
     }
     super::syscall::ap_enter_scheduler()

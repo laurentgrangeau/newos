@@ -9,7 +9,8 @@ use crate::memory::{PhysAddr, UntypedInventory};
 use core::fmt;
 use newos_abi::{CapId, ObjectType, Rights, SysError, auth_gate_ipc, key_ipc, net_ipc, role_badge};
 
-const MAX_NOTIFICATIONS: usize = 16;
+/// Maximum number of kernel `Notification` objects (`0..MAX_NOTIFICATIONS`).
+pub const MAX_NOTIFICATIONS: usize = 16;
 const MAX_NOTIFICATIONS_U32: u32 = 16;
 /// Maximum number of kernel IPC `Endpoint` objects (`0..MAX_ENDPOINTS`).
 pub const MAX_ENDPOINTS: usize = 16;
@@ -17,6 +18,13 @@ const MAX_ENDPOINTS_U32: u32 = 16;
 const ROOT_CSPACE_SLOTS: usize = 64;
 /// Maximum number of isolated protection-domain capability spaces (`PD 0..MAX_IPC_DOMAINS`).
 pub const MAX_IPC_DOMAINS: usize = 8;
+
+/// Object id carried by `Thread` and `CNode` capabilities whose domain has been torn down.
+///
+/// It is out of range for every lookup, so such a capability confers nothing, and it can
+/// never start designating whichever domain is later spawned into the reused slot.
+pub const RETIRED_DOMAIN_ID: u32 = u32::MAX;
+const _: () = assert!(RETIRED_DOMAIN_ID as usize >= MAX_IPC_DOMAINS);
 
 const _: () = assert!(MAX_ENDPOINTS <= 16);
 const _: () = assert!(MAX_ENDPOINTS_U32 as usize == MAX_ENDPOINTS);
@@ -254,6 +262,7 @@ impl KernelIpcState {
     /// - Slot 5 (`BOOTSTRAP_CONSOLE`): `Console` capability (`READ | WRITE`)
     /// - Slot 6 (`BOOTSTRAP_POWER`): `PowerControl` capability (`Exit` / `SysInfo`)
     /// - Slot 7 (`BOOTSTRAP_VSPACE`): `VSpace` capability (`MapPage` / `UnmapPage` / `VirtToPhys`)
+    /// - Slot 38 (`BOOTSTRAP_IOSPACE`): `IoSpace` capability (`VirtToPhys` / `DmaMap`)
     ///
     /// # Errors
     /// Returns [`SysError::SlotOccupied`] or [`SysError::OutOfMemory`] if any bootstrap slot is already occupied.
@@ -334,6 +343,15 @@ impl KernelIpcState {
         let _ = self.root_cspace.insert_root_at(
             17,
             Capability::new(CapObject::Endpoint { id: 6 }, Rights::WRITE),
+        )?;
+        // The supervisor drives the NIC itself in configurations without `net-pd`, and
+        // physical addresses are only given to holders of an `IoSpace`.
+        let _ = self.root_cspace.insert_root_at(
+            38,
+            Capability::new(
+                CapObject::IoSpace { domain_id: 0 },
+                Rights::READ.union(Rights::WRITE),
+            ),
         )?;
         Ok((notif, ep, fault_notif))
     }
@@ -668,7 +686,14 @@ impl KernelIpcState {
             self.root_cspace
                 .insert_root(Capability::new(thread_obj, Rights::ALL))?
         };
-        let cnode_cap = if self.root_cspace.has_live_object(cnode_obj) {
+        let retired_cnode = CapObject::CNode {
+            id: RETIRED_DOMAIN_ID,
+        };
+        let cnode_cap = if self.root_cspace.has_live_object(cnode_obj)
+            // Reuse a `CNode` capability left behind by a torn-down child instead of
+            // consuming a new slot on every respawn.
+            || self.root_cspace.retarget_objects(retired_cnode, cnode_obj, 1) == 1
+        {
             CapId::NULL
         } else {
             self.root_cspace
@@ -847,7 +872,11 @@ impl KernelIpcState {
     }
 
     /// Validate a `Notification` capability in `pd_id`'s `CSpace` for `NotifySignal`, returning
-    /// `(notif_id, effective_badge)` where `effective_badge` incorporates any immutable cap badge.
+    /// `(notif_id, effective_badge)`.
+    ///
+    /// A badged capability signals exactly its own badge and ignores the caller's bits: minting
+    /// a badged `Notification` capability is how a signaller is confined to fixed bits. An
+    /// unbadged capability signals whatever bits the caller passes.
     ///
     /// # Errors
     /// - [`SysError::InvalidArgument`] if `pd_id` is invalid, `cap_id` is not a `Notification`, or its ID is out of range.
@@ -866,11 +895,7 @@ impl KernelIpcState {
         if (id as usize) >= MAX_NOTIFICATIONS {
             return Err(SysError::InvalidArgument);
         }
-        let effective = if cap.badge != 0 {
-            cap.badge | badge
-        } else {
-            badge
-        };
+        let effective = if cap.badge != 0 { cap.badge } else { badge };
         Ok((id, effective))
     }
 
@@ -887,6 +912,33 @@ impl KernelIpcState {
         *slot |= badge;
         self.stats.notify_signals = self.stats.notify_signals.wrapping_add(1);
         Ok(*slot)
+    }
+
+    /// Hand the pending bits of `notif_id` to `waiters` (`(who, mask)` pairs) in order. Each
+    /// waiter consumes the pending bits its mask selects, and `on_wake(who, bits)` is invoked
+    /// for every waiter that received at least one bit. Every waiter with a matching bit is
+    /// served, not just the first. Returns how many were served.
+    pub fn notify_distribute(
+        &mut self,
+        notif_id: u32,
+        waiters: &[(usize, u64)],
+        mut on_wake: impl FnMut(usize, u64),
+    ) -> usize {
+        let mut served = 0;
+        for &(who, mask) in waiters {
+            if mask == 0 {
+                continue;
+            }
+            match self.notify_consume_mask(notif_id, mask) {
+                Ok(0) => {}
+                Ok(bits) => {
+                    on_wake(who, bits);
+                    served += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        served
     }
 
     /// Atomically consume `(word & mask)` from notification `notif_id`, preserving unmatched bits.
@@ -1002,21 +1054,10 @@ impl KernelIpcState {
         cap_id: CapId,
         badge: u64,
     ) -> Result<(), SysError> {
-        let (id, cap_badge) = {
-            let cap = self.cspace(pd_id)?.lookup(cap_id, Rights::WRITE)?;
-            let CapObject::Notification { id } = cap.object else {
-                return Err(SysError::InvalidArgument);
-            };
-            (id as usize, cap.badge)
-        };
-        let slot = self
-            .notifications
-            .get_mut(id)
-            .ok_or(SysError::InvalidArgument)?;
-        let effective_badge = if cap_badge != 0 { cap_badge } else { badge };
-        *slot |= effective_badge;
-        self.stats.notify_signals = self.stats.notify_signals.wrapping_add(1);
-        Ok(())
+        // One definition of what a signal through a capability means, shared with the
+        // `NotifySignal` syscall path.
+        let (id, effective_badge) = self.resolve_notify_signal_for(pd_id, cap_id, badge)?;
+        self.notify_signal_id(id, effective_badge).map(|_| ())
     }
 
     /// Bitwise-OR `badge` into a `Notification` in PD 0's root `CSpace`.
@@ -1331,6 +1372,33 @@ impl KernelIpcState {
         Ok(())
     }
 
+    /// Rewrite every `Thread { id: pd }` and `CNode { id: pd }` capability in every `CSpace` to
+    /// name [`RETIRED_DOMAIN_ID`], returning how many were rewritten.
+    fn retire_domain_object_caps(&mut self, pd: u32) -> usize {
+        let pairs = [
+            (
+                CapObject::Thread { id: pd },
+                CapObject::Thread {
+                    id: RETIRED_DOMAIN_ID,
+                },
+            ),
+            (
+                CapObject::CNode { id: pd },
+                CapObject::CNode {
+                    id: RETIRED_DOMAIN_ID,
+                },
+            ),
+        ];
+        let mut rewritten = 0;
+        for (from, to) in pairs {
+            rewritten += self.root_cspace.retarget_objects(from, to, usize::MAX);
+            for cn in &mut self.domain_cspaces {
+                rewritten += cn.retarget_objects(from, to, usize::MAX);
+            }
+        }
+        rewritten
+    }
+
     /// Clear all capabilities held by an exited protection domain `pd_id` (`M4`), reparenting
     /// any external CDT descendants in other domains and invoking `on_frame(phys, can_reclaim)`
     /// for any `Frame` capabilities it held.
@@ -1342,7 +1410,10 @@ impl KernelIpcState {
         pd_id: usize,
         mut on_frame: impl FnMut(PhysAddr, bool),
     ) -> Result<(), SysError> {
-        let _ = Self::validate_child_pd(pd_id)?;
+        let pd_u32 = Self::validate_child_pd(pd_id)?;
+        // Every `Thread` and `CNode` capability naming this domain, in any `CSpace`, stops
+        // designating it now, so none can act on a later domain that reuses the slot.
+        self.retire_domain_object_caps(pd_u32);
         // Reparent any cross-domain CDT children that pointed into `pd_id` before clearing.
         let mut reparents: [(usize, Option<ExternalParent>); ROOT_CSPACE_SLOTS] =
             [(0, None); ROOT_CSPACE_SLOTS];
@@ -1465,7 +1536,10 @@ impl KernelIpcState {
             return Some(id);
         }
         // Scan dynamic endpoint IDs (skipping reserved bootstrap IDs 0..=6) for any unused slot.
-        (7..MAX_ENDPOINTS_U32).find(|&id| !self.has_live_endpoint_cap(id))
+        let id = (7..MAX_ENDPOINTS_U32).find(|&id| !self.has_live_endpoint_cap(id))?;
+        // A recycled ID is a new object: it must not inherit the old one's buffered message.
+        self.endpoint_state[id as usize] = EndpointState::EMPTY;
+        Some(id)
     }
 
     /// Allocate a free notification ID (`0..MAX_NOTIFICATIONS`), recycling IDs whose capabilities
@@ -1477,7 +1551,10 @@ impl KernelIpcState {
             return Some(id);
         }
         // Scan dynamic notification IDs (skipping reserved bootstrap IDs 0..=1) for any unused slot.
-        (2..MAX_NOTIFICATIONS_U32).find(|&id| !self.has_live_notif_cap(id))
+        let id = (2..MAX_NOTIFICATIONS_U32).find(|&id| !self.has_live_notif_cap(id))?;
+        // A recycled ID is a new object: it must not inherit the old one's pending bits.
+        self.notifications[id as usize] = 0;
+        Some(id)
     }
 
     /// Return `true` if any active `CSpace` holds a live `CapObject::Frame { phys }` capability.
@@ -1887,6 +1964,137 @@ impl KernelIpcState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_and_cnode_caps_die_with_their_domain_and_do_not_follow_slot_reuse() {
+        let mut ipc = KernelIpcState::new();
+        let _ = ipc.init_worker_pd_bootstrap_caps(2).unwrap();
+        let thread = ipc.register_child_thread_cap_in_root(41, 2).unwrap();
+        let _ = ipc.register_child_caps_in_root(2).unwrap();
+        let cnode_obj = CapObject::CNode { id: 2 };
+        assert!(ipc.root_cspace.has_live_object(cnode_obj));
+        assert_eq!(ipc.validate_thread_for(0, thread, Rights::WRITE), Ok(2));
+        // A third domain holds a copy of the supervisor's `Thread` capability.
+        let _ = ipc.init_worker_pd_bootstrap_caps(3).unwrap();
+        let copy_slot = ipc.cspace(3).unwrap().find_free_slot().unwrap();
+        let copy = ipc
+            .cspace_mut(3)
+            .unwrap()
+            .insert_root_at(
+                copy_slot,
+                Capability::new(CapObject::Thread { id: 2 }, Rights::ALL),
+            )
+            .unwrap();
+        assert_eq!(ipc.validate_thread_for(3, copy, Rights::WRITE), Ok(2));
+        let root_caps_before = ipc.root_cspace.occupied_count();
+
+        // Domain 2 is torn down.
+        ipc.clear_domain_cspace(2, |_, _| {}).unwrap();
+        assert_eq!(
+            ipc.validate_thread_for(0, thread, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        assert_eq!(
+            ipc.validate_thread_for(3, copy, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        assert!(!ipc.root_cspace.has_live_object(cnode_obj));
+
+        // A different domain is spawned into slot 2 under another role's fixed slot. The old
+        // handles must not start designating it.
+        let _ = ipc.init_worker_pd_bootstrap_caps(2).unwrap();
+        let other_role = ipc.register_child_thread_cap_in_root(42, 2).unwrap();
+        let _ = ipc.register_child_caps_in_root(2).unwrap();
+        assert_eq!(ipc.validate_thread_for(0, other_role, Rights::WRITE), Ok(2));
+        assert_eq!(
+            ipc.validate_thread_for(0, thread, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        assert_eq!(
+            ipc.validate_thread_for(3, copy, Rights::WRITE),
+            Err(SysError::InvalidArgument)
+        );
+        // The supervisor's `CNode` capability slot was reused, not leaked: the only new
+        // root capability is the `Thread` at fixed slot 42.
+        assert!(ipc.root_cspace.has_live_object(cnode_obj));
+        assert_eq!(ipc.root_cspace.occupied_count(), root_caps_before + 1);
+    }
+
+    #[test]
+    fn badged_notification_cap_signals_only_its_badge_on_the_syscall_path() {
+        let mut ipc = KernelIpcState::new();
+        let (notif, _ep, _fault) = ipc.init_bootstrap_caps(None).unwrap();
+        let slot = ipc.root_cspace.find_free_slot().unwrap();
+        let badged = ipc
+            .root_cspace
+            .mint(notif, slot, Rights::WRITE, Some(0b0100))
+            .unwrap();
+        // The holder of the badged capability asks for every bit: it gets only its badge.
+        let (id, effective) = ipc.resolve_notify_signal_for(0, badged, u64::MAX).unwrap();
+        assert_eq!(effective, 0b0100);
+        ipc.notify_signal_id(id, effective).unwrap();
+        assert_eq!(ipc.notify_poll(notif), Ok(0b0100));
+        // The capability-taking helper agrees with the syscall path.
+        ipc.notify_signal_for(0, badged, u64::MAX).unwrap();
+        assert_eq!(ipc.notify_poll(notif), Ok(0b0100));
+        // An unbadged capability signals the caller's bits unchanged.
+        assert_eq!(
+            ipc.resolve_notify_signal_for(0, notif, 0b1010),
+            Ok((id, 0b1010))
+        );
+    }
+
+    #[test]
+    fn notify_distribute_serves_every_waiter_with_a_matching_bit() {
+        let mut ipc = KernelIpcState::new();
+        let mut served = [(usize::MAX, 0u64); 4];
+        let mut n = 0;
+        // Disjoint masks, one signal carrying both bits: both waiters are served.
+        ipc.notify_signal_id(3, 0b11).unwrap();
+        let count = ipc.notify_distribute(3, &[(1, 0b01), (2, 0b10)], |who, bits| {
+            served[n] = (who, bits);
+            n += 1;
+        });
+        assert_eq!(count, 2);
+        assert_eq!(&served[..n], &[(1, 0b01), (2, 0b10)]);
+        assert_eq!(ipc.notify_consume_mask(3, u64::MAX), Ok(0));
+
+        // Overlapping masks: the first waiter takes the shared bit, the second still gets
+        // the bit only it asked for, and a waiter with nothing pending is skipped.
+        n = 0;
+        ipc.notify_signal_id(3, 0b111).unwrap();
+        let count = ipc.notify_distribute(
+            3,
+            &[(5, 0b011), (6, 0b110), (7, 0b1000), (4, 0)],
+            |who, bits| {
+                served[n] = (who, bits);
+                n += 1;
+            },
+        );
+        assert_eq!(count, 2);
+        assert_eq!(&served[..n], &[(5, 0b011), (6, 0b100)]);
+
+        // Nothing pending: nobody is served. An invalid notification serves nobody.
+        assert_eq!(ipc.notify_distribute(3, &[(1, 0b1)], |_, _| {}), 0);
+        let bad = u32::try_from(MAX_NOTIFICATIONS).unwrap();
+        assert_eq!(ipc.notify_distribute(bad, &[(1, 0b1)], |_, _| {}), 0);
+    }
+
+    #[test]
+    fn recycled_endpoint_and_notification_ids_start_empty() {
+        let mut ipc = KernelIpcState::new();
+        ipc.next_endpoint_id = u16::try_from(MAX_ENDPOINTS).unwrap();
+        ipc.next_notif_id = u16::try_from(MAX_NOTIFICATIONS).unwrap();
+        // Stale state left behind by objects whose last capability is gone.
+        ipc.endpoint_state[7] = EndpointState::from_sender(Some(3));
+        ipc.notifications[2] = 0xFFFF;
+
+        assert_eq!(ipc.alloc_endpoint_id(), Some(7));
+        assert!(ipc.endpoint_state[7].is_empty());
+        assert_eq!(ipc.ipc_recv_resolved(7), Err(SysError::WouldBlock));
+        assert_eq!(ipc.alloc_notif_id(), Some(2));
+        assert_eq!(ipc.notifications[2], 0);
+    }
 
     #[test]
     fn notification_coalesces_bits_and_clears_on_poll() {

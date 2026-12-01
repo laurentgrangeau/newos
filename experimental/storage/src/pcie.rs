@@ -172,7 +172,9 @@ impl<T: StorageMmioTransport> PcieEcam<T> {
             dev,
             func,
             PCI_REG_COMMAND_STATUS,
-            cur | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
+            // The upper half is the status register, whose error bits clear when written
+            // as one. Write zeros there so enabling the device does not wipe them.
+            (cur & 0x0000_FFFF) | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER,
         )
     }
 
@@ -238,10 +240,12 @@ mod tests {
         assert_eq!(d.msix_cap_offset, Some(0x50));
 
         ecam.enable_bus_master(0, 0, 0).expect("enable bm");
-        assert_ne!(
+        assert_eq!(
             *mock.cmd_written.borrow() & (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER),
-            0
+            PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER
         );
+        // The mock reports a status bit; it must not be written back.
+        assert_eq!(*mock.cmd_written.borrow() & 0xFFFF_0000, 0);
     }
 
     #[test]

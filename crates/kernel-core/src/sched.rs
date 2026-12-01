@@ -659,6 +659,12 @@ impl<const MAX_THREADS: usize> Scheduler<MAX_THREADS> {
     }
 }
 
+/// **Not used by the kernel.**
+///
+/// The running kernel keeps one global run queue ([`Scheduler`]) for all CPUs; this per-CPU
+/// model, with its work stealing, is exercised only by host tests. Its tests and benchmarks
+/// say nothing about how the kernel schedules.
+///
 /// Multi-core SMP scheduler managing per-CPU runqueues with least-loaded placement and work-stealing.
 #[cfg(feature = "smp")]
 pub struct SmpScheduler<const MAX_CPUS: usize, const MAX_THREADS_PER_CPU: usize> {
